@@ -9,6 +9,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -181,6 +182,139 @@ class GitHubClientCheckRunsTest {
             assertTrue(patchBody.path("external_id").isMissingNode)
             assertEquals("completed", patchBody.path("status").asText())
             assertEquals("cancelled", patchBody.path("conclusion").asText())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `real GET follows a same-origin redirect and parses the canonical read response`() {
+        val received = CopyOnWriteArrayList<RecordedRequest>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            received += RecordedRequest(
+                method = exchange.requestMethod,
+                path = exchange.requestURI.path,
+                body = "",
+                authorization = exchange.requestHeaders.getFirst("Authorization"),
+                accept = exchange.requestHeaders.getFirst("Accept"),
+                apiVersion = exchange.requestHeaders.getFirst("X-GitHub-Api-Version"),
+                contentType = exchange.requestHeaders.getFirst("Content-Type"),
+            )
+            val (status, location, responseBody) = if (exchange.requestURI.path == "/repos/owner/repo/pulls/41") {
+                Triple(301, "/repos/owner/repo/pulls/42", "")
+            } else {
+                Triple(200, null, """{"number":42,"title":"Canonical pull request"}""")
+            }
+            location?.let { exchange.responseHeaders.set("Location", it) }
+            val bytes = responseBody.toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val client = RealRequestClient().apply { maxAttempts = 1 }
+
+            val pr = client.getPr("test-token", repo, 41, base)
+
+            assertEquals(42, pr?.number)
+            assertEquals("Canonical pull request", pr?.title)
+            assertEquals(
+                listOf("/repos/owner/repo/pulls/41", "/repos/owner/repo/pulls/42"),
+                received.map { it.path },
+            )
+            assertTrue(received.all { it.method == "GET" })
+            assertTrue(received.all { it.authorization == "Bearer test-token" })
+            assertTrue(received.all { it.apiVersion == GitHubClient.DEFAULT_API_VERSION })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `real transport does not follow write redirects or send credentials across origins`() {
+        val writeRequests = CopyOnWriteArrayList<RecordedRequest>()
+        val secondOriginRequests = CopyOnWriteArrayList<String?>()
+        val canonicalWriteRequests = AtomicInteger()
+        val secondOrigin = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        secondOrigin.createContext("/") { exchange ->
+            secondOriginRequests += exchange.requestHeaders.getFirst("Authorization")
+            exchange.requestBody.use { it.readBytes() }
+            val response = """{"number":42}""".toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
+        secondOrigin.start()
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            val path = exchange.requestURI.path
+            writeRequests += RecordedRequest(
+                method = exchange.requestMethod,
+                path = path,
+                body = "",
+                authorization = exchange.requestHeaders.getFirst("Authorization"),
+                accept = exchange.requestHeaders.getFirst("Accept"),
+                apiVersion = exchange.requestHeaders.getFirst("X-GitHub-Api-Version"),
+                contentType = exchange.requestHeaders.getFirst("Content-Type"),
+            )
+            val location = if (exchange.requestMethod == "GET" && path == "/repos/owner/repo/pulls/41") {
+                "http://127.0.0.1:${secondOrigin.address.port}/private"
+            } else {
+                if (path.startsWith("/canonical/") &&
+                    (exchange.requestMethod == "POST" || exchange.requestMethod == "PATCH")
+                ) {
+                    canonicalWriteRequests.incrementAndGet()
+                }
+                "/canonical$path"
+            }
+            exchange.responseHeaders.set("Location", location)
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.start()
+
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val client = RealRequestClient().apply { maxAttempts = 3 }
+
+            assertEquals(302, client.sendRaw("POST", "$base/post-redirect", "test-token", "{}")?.code)
+            assertEquals(302, client.sendRaw("PATCH", "$base/patch-redirect", "test-token", "{}")?.code)
+            assertEquals(null, client.getPr("test-token", repo, 41, base))
+
+            assertEquals(listOf("POST", "PATCH", "GET"), writeRequests.map { it.method })
+            assertEquals(0, canonicalWriteRequests.get())
+            assertTrue(writeRequests.all { it.authorization == "Bearer test-token" })
+            assertTrue(secondOriginRequests.isEmpty(), "a cross-origin redirect must not receive the bearer token")
+        } finally {
+            server.stop(0)
+            secondOrigin.stop(0)
+        }
+    }
+
+    @Test
+    fun `real GET redirect chains stop at the configured bound`() {
+        val requestCount = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            val index = requestCount.getAndIncrement()
+            exchange.responseHeaders.set("Location", "/chain/${index + 1}")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.start()
+
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val client = RealRequestClient().apply { maxAttempts = 1 }
+
+            assertNull(client.getPr("test-token", repo, 41, "$base/chain/0"))
+            assertEquals(GitHubClient.MAX_SAME_ORIGIN_REDIRECTS + 1, requestCount.get())
         } finally {
             server.stop(0)
         }

@@ -12,17 +12,18 @@ import io.github.dlachouette.teamcity.github.api.CheckRunUpdateResult
 import io.github.dlachouette.teamcity.github.api.GitHubClient
 import io.github.dlachouette.teamcity.github.api.RepoCoords
 import io.github.dlachouette.teamcity.github.queue.DraftBuildQueueCleaner
+import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import jetbrains.buildServer.serverSide.BuildPromotion
 import jetbrains.buildServer.serverSide.SBuild
-import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import java.nio.file.Path
 import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -317,9 +318,23 @@ class CheckRunLifecycleCoordinatorTest {
         val recoveredRegistry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
         val remote = FakeGitHubClient()
         val recovered = CheckRunLifecycleCoordinator(recoveredRegistry, remote)
-        assertEquals(BuildPromotionLookup.Missing, lookupBuildPromotion { null })
-        assertTrue(recovered.commitPolicyOutcome(identity, "token", repo, "api", "policy-outcome/reconciliation"))
+        var committed = false
+        val result = reconcilePreparedPolicyOutcome(
+            entry = recoveredRegistry.entry(identity.promotionId)!!,
+            lookup = lookupBuildPromotion { null },
+            onUnavailable = { error("a missing promotion must not be unavailable: $it") },
+            rollback = { recovered.rollbackPolicyOutcome(identity) },
+            currentEntry = { recoveredRegistry.entry(identity.promotionId) },
+            buildMatches = { _, _ -> false },
+            publishAssociatedBuild = { _, _ -> error("there is no associated build") },
+            commitOutcome = { _, promotion ->
+                assertNull(promotion)
+                committed = recovered.commitPolicyOutcome(identity, "token", repo, "api", "policy-outcome/reconciliation")
+            },
+        )
 
+        assertEquals(PreparedPolicyOutcomeResult.Handled, result)
+        assertTrue(committed)
         assertEquals(1, remote.creates.size)
         assertEquals(CheckRunConclusion.SKIPPED, remote.creates.single().conclusion)
         assertEquals("Skipped: draft PR", remote.creates.single().outputTitle)
@@ -339,9 +354,27 @@ class CheckRunLifecycleCoordinatorTest {
         val remote = FakeGitHubClient()
         val recovered = CheckRunLifecycleCoordinator(recoveredRegistry, remote)
         val lookupFailure = lookupBuildPromotion { throw IllegalStateException("temporary lookup failure") }
-        assertTrue(lookupFailure is BuildPromotionLookup.Unavailable)
-        assertFalse(recoveredRegistry.entry(identity.promotionId)?.policyOutcome?.committed ?: true)
+        val preparedEntry = recoveredRegistry.entry(identity.promotionId)!!
+        val journalBeforeFailure = Files.readAllBytes(file.toPath())
+        var failureLogged = false
+        var commitCalls = 0
+        val unavailable = reconcilePreparedPolicyOutcome(
+            entry = preparedEntry,
+            lookup = lookupFailure,
+            onUnavailable = { failureLogged = it.message == "temporary lookup failure" },
+            rollback = { recovered.rollbackPolicyOutcome(identity) },
+            currentEntry = { recoveredRegistry.entry(identity.promotionId) },
+            buildMatches = { _, _ -> error("an unavailable lookup must not inspect a promotion") },
+            publishAssociatedBuild = { _, _ -> error("an unavailable lookup must not publish a build") },
+            commitOutcome = { _, _ -> commitCalls++ },
+        )
+        assertEquals(PreparedPolicyOutcomeResult.Handled, unavailable)
+        assertTrue(failureLogged)
+        assertEquals(preparedEntry, recoveredRegistry.entry(identity.promotionId))
+        assertTrue(journalBeforeFailure.contentEquals(Files.readAllBytes(file.toPath())))
+        assertEquals(0, commitCalls)
         assertTrue(remote.creates.isEmpty())
+        assertTrue(remote.updates.isEmpty())
 
         lateinit var promotion: BuildPromotion
         val ownBuild = interfaceProxy(SBuild::class.java) { method ->
@@ -359,20 +392,32 @@ class CheckRunLifecycleCoordinatorTest {
                 else -> null
             }
         }
-        val found = lookupBuildPromotion { promotion } as BuildPromotionLookup.Found
+        val found = BuildPromotionLookup.Found(promotion)
         assertFalse(DraftBuildQueueCleaner.removalCompletedBeforeOwnBuild(found.promotion))
-        assertTrue(recovered.rollbackPolicyOutcome(identity))
-        assertTrue(
-            recovered.publish(
-                identity,
-                "token",
-                repo,
-                request(CheckRunStatus.COMPLETED, "Build failed", CheckRunConclusion.FAILURE),
-                "api",
-                "reconciled own failure",
-            ),
+        var failurePublished = false
+        val ownBuildRecovery = reconcilePreparedPolicyOutcome(
+            entry = recoveredRegistry.entry(identity.promotionId)!!,
+            lookup = found,
+            onUnavailable = { error("the promotion was found: $it") },
+            rollback = { recovered.rollbackPolicyOutcome(identity) },
+            currentEntry = { recoveredRegistry.entry(identity.promotionId) },
+            buildMatches = { _, build -> build.buildPromotion.id == identity.promotionId },
+            publishAssociatedBuild = { _, _ ->
+                failurePublished = recovered.publish(
+                    identity,
+                    "token",
+                    repo,
+                    request(CheckRunStatus.COMPLETED, "Build failed", CheckRunConclusion.FAILURE),
+                    "api",
+                    "reconciled own failure",
+                )
+            },
+            commitOutcome = { _, _ -> commitCalls++ },
         )
 
+        assertEquals(PreparedPolicyOutcomeResult.Handled, ownBuildRecovery)
+        assertTrue(failurePublished)
+        assertEquals(0, commitCalls)
         assertNull(recoveredRegistry.entry(identity.promotionId)?.policyOutcome)
         assertEquals(1, remote.creates.size)
         assertEquals(CheckRunConclusion.FAILURE, remote.creates.single().conclusion)

@@ -846,7 +846,10 @@ registry proves that POST never started or GitHub explicitly rejected it; an
 uncertain create remains lookup-only.
 The transport uses Java 21's built-in HTTP client with the bridge's connection
 and request timeouts, API-version and authentication headers, full response
-bodies, and existing retry rules.
+bodies, and existing retry rules. Read-only requests may follow up to five
+same-origin redirects. Create and update writes are not redirected, and a
+cross-origin redirect is not followed, so the bearer token stays on its
+configured origin.
 
 | Event | Check Run `status` | Check Run `conclusion` | `output.title` |
 |---|---|---|---|

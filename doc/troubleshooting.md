@@ -581,11 +581,16 @@ terminal state.
 finished record (failed to start) as **"Build failed"** (red), so a
 failed dependency reaches a terminal state and can block the merge.
 In a fan-out where every BuildType depends on one build that fails,
-that build and all of its dependents end up "Build failed". System-removed
-duplicate promotions do not create a competing Check Run; if one already
-opened while queued, that exact run is finalized as **"Skipped before start"**.
-If the bridge cannot resolve its repository configuration or credentials, it
-keeps the run open for reconciliation instead of forgetting it.
+that build and all of its dependents end up "Build failed". A same-promotion
+build result observed before the cleaner outcome commits, including a
+failed-to-start result, takes precedence over that policy outcome. A deliberate
+filter skip or verified success reuse is reported only when its saved
+per-promotion intent is confirmed after removal. An unidentified system removal
+stays pending for reconciliation,
+which reports a matching completed build or concludes the promotion as
+cancelled when no matching result exists. If the bridge cannot resolve its
+repository configuration or credentials, it keeps the run open for
+reconciliation instead of forgetting it.
 
 ### Verify
 

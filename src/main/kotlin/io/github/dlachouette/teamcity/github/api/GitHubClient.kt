@@ -4,13 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.intellij.openapi.diagnostic.Logger
+import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse as JdkHttpResponse
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
+import java.util.Locale
 
 open class GitHubClient {
 
@@ -464,28 +465,47 @@ open class GitHubClient {
         token: String?,
         jsonBody: String? = null,
     ): HttpResponse? {
-        return try {
-            val builder = HttpRequest.newBuilder(URI.create(urlSpec))
-                .timeout(Duration.ofMillis(READ_TIMEOUT_MS.toLong()))
-                .header("Accept", ACCEPT_HEADER)
-                .header("X-GitHub-Api-Version", apiVersion)
-            if (token != null) builder.header("Authorization", "Bearer $token")
-            val body = if (jsonBody == null) {
-                HttpRequest.BodyPublishers.noBody()
-            } else {
-                builder.header("Content-Type", "application/json")
-                HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8)
+        try {
+            val initialUri = URI.create(urlSpec)
+            var requestUri = initialUri
+            var redirectsFollowed = 0
+            val visited = hashSetOf(initialUri.normalize())
+            while (true) {
+                val builder = HttpRequest.newBuilder(requestUri)
+                    .timeout(Duration.ofMillis(READ_TIMEOUT_MS.toLong()))
+                    .header("Accept", ACCEPT_HEADER)
+                    .header("X-GitHub-Api-Version", apiVersion)
+                if (token != null) builder.header("Authorization", "Bearer $token")
+                val body = if (jsonBody == null) {
+                    HttpRequest.BodyPublishers.noBody()
+                } else {
+                    builder.header("Content-Type", "application/json")
+                    HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8)
+                }
+                val request = builder.method(method, body).build()
+                val response = HTTP_CLIENT.send(request, JdkHttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                val result = HttpResponse(code = response.statusCode(), body = response.body(), headers = response.headers().map())
+                if (!method.equals("GET", ignoreCase = true) || response.statusCode() !in REDIRECT_STATUSES ||
+                    redirectsFollowed >= MAX_SAME_ORIGIN_REDIRECTS
+                ) {
+                    return result
+                }
+                val location = response.headers().firstValue("Location").orElse(null) ?: return result
+                val destination = runCatching { requestUri.resolve(location).normalize() }.getOrNull() ?: return result
+                if (!sameOrigin(initialUri, destination) || destination.rawUserInfo != null || destination.rawFragment != null) {
+                    return result
+                }
+                if (!visited.add(destination)) return result
+                requestUri = destination
+                redirectsFollowed++
             }
-            val request = builder.method(method, body).build()
-            val response = HTTP_CLIENT.send(request, JdkHttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-            HttpResponse(code = response.statusCode(), body = response.body(), headers = response.headers().map())
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             LOG.warn("HTTP $method $urlSpec was interrupted")
-            null
+            return null
         } catch (e: Exception) {
             LOG.warn("HTTP $method $urlSpec failed: ${e.message}")
-            null
+            return null
         }
     }
 
@@ -498,9 +518,12 @@ open class GitHubClient {
         const val ACCEPT_HEADER: String = "application/vnd.github+json"
         const val CONNECT_TIMEOUT_MS: Int = 5000
         const val READ_TIMEOUT_MS: Int = 10000
+        internal const val MAX_SAME_ORIGIN_REDIRECTS: Int = 5
+        private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
 
         private val HTTP_CLIENT: HttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT_MS.toLong()))
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build()
 
         const val DEFAULT_MAX_ATTEMPTS: Int = 3
@@ -762,6 +785,22 @@ open class GitHubClient {
 
         private fun encodeQueryParameter(value: String): String =
             java.net.URLEncoder.encode(value, Charsets.UTF_8)
+
+        private fun sameOrigin(first: URI, second: URI): Boolean {
+            val firstScheme = first.scheme?.lowercase(Locale.ROOT) ?: return false
+            val secondScheme = second.scheme?.lowercase(Locale.ROOT) ?: return false
+            if (firstScheme !in setOf("http", "https") || secondScheme != firstScheme) return false
+            val firstHost = first.host?.lowercase(Locale.ROOT) ?: return false
+            val secondHost = second.host?.lowercase(Locale.ROOT) ?: return false
+            return firstHost == secondHost && effectivePort(first) == effectivePort(second)
+        }
+
+        private fun effectivePort(uri: URI): Int = when {
+            uri.port >= 0 -> uri.port
+            uri.scheme.equals("http", ignoreCase = true) -> 80
+            uri.scheme.equals("https", ignoreCase = true) -> 443
+            else -> -1
+        }
 
         private fun parseCheckRunPage(json: String): CheckRunPage? {
             return try {

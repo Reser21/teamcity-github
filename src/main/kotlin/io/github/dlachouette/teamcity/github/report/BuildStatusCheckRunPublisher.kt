@@ -56,6 +56,53 @@ internal fun lookupBuildPromotion(lookup: () -> BuildPromotion?): BuildPromotion
         BuildPromotionLookup.Unavailable(e)
     }
 
+internal sealed interface PreparedPolicyOutcomeResult {
+    data object NotPrepared : PreparedPolicyOutcomeResult
+    data object Handled : PreparedPolicyOutcomeResult
+    data class Continue(val entry: OpenCheckRunRegistry.Entry) : PreparedPolicyOutcomeResult
+}
+
+internal fun reconcilePreparedPolicyOutcome(
+    entry: OpenCheckRunRegistry.Entry,
+    lookup: BuildPromotionLookup,
+    onUnavailable: (Exception) -> Unit,
+    rollback: () -> Boolean,
+    currentEntry: () -> OpenCheckRunRegistry.Entry?,
+    buildMatches: (OpenCheckRunRegistry.Entry, SBuild) -> Boolean,
+    publishAssociatedBuild: (OpenCheckRunRegistry.Entry, SBuild) -> Unit,
+    commitOutcome: (OpenCheckRunRegistry.Entry, BuildPromotion?) -> Unit,
+): PreparedPolicyOutcomeResult {
+    val policyOutcome = entry.policyOutcome ?: return PreparedPolicyOutcomeResult.NotPrepared
+    val promotion = when (lookup) {
+        is BuildPromotionLookup.Found -> lookup.promotion
+        BuildPromotionLookup.Missing -> null
+        is BuildPromotionLookup.Unavailable -> {
+            onUnavailable(lookup.error)
+            return PreparedPolicyOutcomeResult.Handled
+        }
+    }
+
+    if (!policyOutcome.committed) {
+        val associated = promotion?.associatedBuild
+        when {
+            associated != null -> {
+                if (!rollback()) return PreparedPolicyOutcomeResult.Handled
+                val restored = currentEntry() ?: entry
+                if (buildMatches(restored, associated)) publishAssociatedBuild(restored, associated)
+                return PreparedPolicyOutcomeResult.Handled
+            }
+            promotion?.queuedBuild != null -> {
+                if (!rollback()) return PreparedPolicyOutcomeResult.Handled
+                return PreparedPolicyOutcomeResult.Continue(currentEntry() ?: entry)
+            }
+        }
+    }
+
+    val pending = currentEntry() ?: entry
+    if (pending.policyOutcome != null) commitOutcome(pending, promotion)
+    return PreparedPolicyOutcomeResult.Handled
+}
+
 // Publishes a Check Run to GitHub at every lifecycle transition for
 // an opted-in PR build:
 //   - buildTypeAddedToQueue   -> status=queued, "Queued"
@@ -664,18 +711,77 @@ class BuildStatusCheckRunPublisher(
         var concluded = 0
         entries.forEach { entry ->
             var currentEntry = entry
-            val promotion = when (val lookup = lookupBuildPromotion {
+            val lookup = lookupBuildPromotion {
                 buildPromotionManager.findPromotionById(entry.promotionId)
-            }) {
-                is BuildPromotionLookup.Found -> lookup.promotion
-                BuildPromotionLookup.Missing -> null
-                is BuildPromotionLookup.Unavailable -> {
-                    LOG.warn(
-                        "Cannot reconcile Check Run for promotion ${entry.promotionId}: TeamCity lookup failed; preserving its state for a later sweep",
-                        lookup.error,
-                    )
-                    return@forEach
+            }
+            val promotion = (lookup as? BuildPromotionLookup.Found)?.promotion
+            val policyIdentity = if (entry.policyOutcome != null) storedIdentity(entry) else null
+            if (entry.policyOutcome != null && policyIdentity == null) {
+                LOG.warn("Cannot recover policy outcome for promotion ${entry.promotionId}: its stored Check Run identity is incomplete")
+                return@forEach
+            }
+            if (entry.policyOutcome != null) {
+                when (val result = reconcilePreparedPolicyOutcome(
+                    entry = entry,
+                    lookup = lookup,
+                    onUnavailable = { error ->
+                        LOG.warn(
+                            "Cannot reconcile Check Run for promotion ${entry.promotionId}: TeamCity lookup failed; preserving its state for a later sweep",
+                            error,
+                        )
+                    },
+                    rollback = { lifecycle.rollbackPolicyOutcome(policyIdentity!!) },
+                    currentEntry = { openRows.entry(entry.promotionId) },
+                    buildMatches = { restored, associated ->
+                        buildMatchesCheckIdentity(restored, associated).also { matches ->
+                            if (!matches) {
+                                LOG.warn("Prepared policy outcome for promotion ${entry.promotionId} was cancelled because its associated build has a different Check Run identity")
+                            }
+                        }
+                    },
+                    publishAssociatedBuild = { restored, associated ->
+                        if (associated.isFinished) publishCompleted(associated, associated.canceledInfo != null, restored)
+                        else publishInProgress(associated)
+                    },
+                    commitOutcome = { pending, currentPromotion ->
+                        val repo = repoFromSlug(pending.repoSlug)
+                        val buildType = currentPromotion?.buildType
+                            ?: projectManager.findBuildTypeByExternalId(pending.buildTypeExternalId)
+                        val ctx = buildType?.let { bt ->
+                            BridgeFeatureReader.read(bt)?.let { config -> contextFor(bt, config, pending.headSha) }
+                        }
+                        if (repo == null) {
+                            LOG.warn("Cannot recover policy outcome for promotion ${entry.promotionId}: its stored repository is incomplete")
+                        } else if (!serverSettings.dryRun()) {
+                            val access = ctx?.takeIf {
+                                targetMatchesContext(pending, it) && serverSettings.isRepoAllowed(repo.slug)
+                            }
+                            val published = lifecycle.commitPolicyOutcome(
+                                policyIdentity!!,
+                                access?.accessToken,
+                                repo,
+                                access?.apiBase ?: GitHubClient.DEFAULT_API_BASE,
+                                "policy-outcome/reconciliation",
+                            )
+                            if (published) {
+                                concluded++
+                                metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_POSTED)
+                            } else if (access != null) {
+                                metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
+                            }
+                        }
+                    },
+                )) {
+                    PreparedPolicyOutcomeResult.NotPrepared -> Unit
+                    PreparedPolicyOutcomeResult.Handled -> return@forEach
+                    is PreparedPolicyOutcomeResult.Continue -> currentEntry = result.entry
                 }
+            } else if (lookup is BuildPromotionLookup.Unavailable) {
+                LOG.warn(
+                    "Cannot reconcile Check Run for promotion ${entry.promotionId}: TeamCity lookup failed; preserving its state for a later sweep",
+                    lookup.error,
+                )
+                return@forEach
             }
             val associated = promotion?.associatedBuild
             val action = decideReconcile(
@@ -685,63 +791,6 @@ class BuildStatusCheckRunPublisher(
                 associatedFinished = associated?.isFinished == true,
             )
             val buildType = promotion?.buildType ?: projectManager.findBuildTypeByExternalId(entry.buildTypeExternalId)
-
-            if (entry.policyOutcome != null) {
-                val identity = storedIdentity(entry)
-                if (identity == null) {
-                    LOG.warn("Cannot recover policy outcome for promotion ${entry.promotionId}: its stored Check Run identity is incomplete")
-                    return@forEach
-                }
-                if (!entry.policyOutcome.committed) {
-                    when {
-                        associated != null -> {
-                            if (!lifecycle.rollbackPolicyOutcome(identity)) return@forEach
-                            val restored = openRows.entry(entry.promotionId) ?: entry
-                            if (!buildMatchesCheckIdentity(restored, associated)) {
-                                LOG.warn("Prepared policy outcome for promotion ${entry.promotionId} was cancelled because its associated build has a different Check Run identity")
-                            } else if (associated.isFinished) {
-                                publishCompleted(associated, associated.canceledInfo != null, restored)
-                            } else {
-                                publishInProgress(associated)
-                            }
-                            return@forEach
-                        }
-                        promotion?.queuedBuild != null -> {
-                            if (!lifecycle.rollbackPolicyOutcome(identity)) return@forEach
-                            currentEntry = openRows.entry(entry.promotionId) ?: entry
-                        }
-                    }
-                }
-
-                val pending = openRows.entry(entry.promotionId) ?: currentEntry
-                if (pending.policyOutcome != null) {
-                    val repo = repoFromSlug(pending.repoSlug)
-                    val ctx = buildType?.let { bt ->
-                        BridgeFeatureReader.read(bt)?.let { config -> contextFor(bt, config, pending.headSha) }
-                    }
-                    if (repo == null) {
-                        LOG.warn("Cannot recover policy outcome for promotion ${entry.promotionId}: its stored repository is incomplete")
-                    } else if (!serverSettings.dryRun()) {
-                        val access = ctx?.takeIf {
-                            targetMatchesContext(pending, it) && serverSettings.isRepoAllowed(repo.slug)
-                        }
-                        val published = lifecycle.commitPolicyOutcome(
-                            identity,
-                            access?.accessToken,
-                            repo,
-                            access?.apiBase ?: GitHubClient.DEFAULT_API_BASE,
-                            "policy-outcome/reconciliation",
-                        )
-                        if (published) {
-                            concluded++
-                            metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_POSTED)
-                        } else if (access != null) {
-                            metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
-                        }
-                    }
-                    return@forEach
-                }
-            }
 
             if (currentEntry.checkRunId == null && buildType != null) {
                 val config = BridgeFeatureReader.read(buildType)?.takeIf { it.publishChecks }
