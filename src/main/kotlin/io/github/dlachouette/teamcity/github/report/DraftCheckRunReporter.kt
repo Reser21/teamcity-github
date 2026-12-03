@@ -18,12 +18,9 @@ import java.util.concurrent.ConcurrentHashMap
 // the durable promotion lifecycle owned by BuildStatusCheckRunPublisher.
 //
 // Idempotent via a per-(sha, BT) dedup set, so webhook retries for the
-// same SHA emit at most one Check Run per BuildType.
-//
-// The set is never invalidated, deliberately: for one commit in one build
-// configuration the Skipped row says the same thing whoever asks, so a second
-// post would only repeat it. (A per-SHA invalidation helper existed here with
-// no caller at all — removed rather than kept "just in case".)
+// same SHA emit at most one Check Run per BuildType after a confirmed or
+// ambiguous create. Only an explicit GitHub rejection releases the key,
+// because that response proves no Check Run was accepted.
 class DraftCheckRunReporter(
     private val tokenResolver: TokenResolver,
     private val gitHubClient: GitHubClient,
@@ -31,7 +28,7 @@ class DraftCheckRunReporter(
     private val serverSettings: io.github.dlachouette.teamcity.github.config.BridgeServerSettings,
 ) {
 
-    private val published = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+    private val skipCheckRunDeduplicator = StandaloneCheckRunDeduplicator()
 
     fun postSkippedCheckRun(
         buildType: SBuildType,
@@ -66,16 +63,29 @@ class DraftCheckRunReporter(
         )
 
         val dedupKey = headSha to buildType.externalId
-        if (!published.add(dedupKey)) return false
-
-        val ok = gitHubClient.createCheckRun(access.token, config.repo, request, access.apiBase) is CheckRunCreateResult.Created
-        if (!ok) {
-            published.remove(dedupKey)
-            LOG.warn("Skipped Check Run POST failed for ${config.repo.slug}@$headSha (${buildType.externalId})")
-        } else {
-            LOG.info("Posted Skipped Check Run for ${config.repo.slug}@$headSha (${buildType.externalId}) — reason=${reason.name}")
+        val result = skipCheckRunDeduplicator.postOnce(dedupKey) {
+            gitHubClient.createCheckRun(access.token, config.repo, request, access.apiBase)
+        } ?: return false
+        return when (result) {
+            is CheckRunCreateResult.Created -> {
+                LOG.info("Posted Skipped Check Run for ${config.repo.slug}@$headSha (${buildType.externalId}) — reason=${reason.name}")
+                true
+            }
+            CheckRunCreateResult.Uncertain -> {
+                LOG.warn(
+                    "Skipped Check Run POST outcome is uncertain for ${config.repo.slug}@$headSha " +
+                        "(${buildType.externalId}); duplicate webhook posts will be suppressed"
+                )
+                false
+            }
+            is CheckRunCreateResult.Rejected -> {
+                LOG.warn(
+                    "Skipped Check Run POST was rejected with HTTP ${result.statusCode} " +
+                        "(retryable=${result.retryable}) for ${config.repo.slug}@$headSha (${buildType.externalId})"
+                )
+                false
+            }
         }
-        return ok
     }
 
     // Report the success reused for a queued build that was dropped as
@@ -113,6 +123,23 @@ class DraftCheckRunReporter(
 
     companion object {
         private val LOG = Logger.getInstance(DraftCheckRunReporter::class.java.name)
+    }
+}
+
+/**
+ * Deduplicates webhook-only Check Run creates, which have no promotion row to
+ * recover from after a callback retry. An uncertain result keeps its key: GitHub
+ * may have accepted the POST before the response was lost. A returned rejection
+ * proves the POST was not accepted and releases the key for a later retry.
+ */
+internal class StandaloneCheckRunDeduplicator {
+    private val posted = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+
+    fun postOnce(key: Pair<String, String>, create: () -> CheckRunCreateResult): CheckRunCreateResult? {
+        if (!posted.add(key)) return null
+        val result = create()
+        if (result is CheckRunCreateResult.Rejected) posted.remove(key)
+        return result
     }
 }
 
