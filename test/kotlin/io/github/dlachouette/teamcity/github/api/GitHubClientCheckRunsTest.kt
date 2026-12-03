@@ -406,14 +406,16 @@ class GitHubClientCheckRunsTest {
     }
 
     @Test
-    fun `lookup uses all check runs and exact external id name and sha`(){
+    fun `lookup filters foreign same-name Actions states before parsing the TeamCity row`(){
         val client = StubClient().apply {
             respond = {
                 HttpResponse(
                     200,
-                    """{"total_count":2,"check_runs":[
-                      {"id":1,"external_id":null,"name":"Unrelated check","head_sha":"sha123","status":"queued"},
-                      {"id":2,"external_id":"tcgh:4:hash","name":"TeamCity / Build","head_sha":"sha123","status":"in_progress"}
+                    """{"total_count":4,"check_runs":[
+                      {"id":1,"external_id":"actions:1","name":"TeamCity / Build","head_sha":"sha123","status":"waiting"},
+                      {"id":2,"external_id":"actions:2","name":"TeamCity / Build","head_sha":"sha123","status":"pending"},
+                      {"id":3,"external_id":"actions:3","name":"TeamCity / Build","head_sha":"sha123","status":"requested"},
+                      {"id":4,"external_id":"tcgh:4:hash","name":"TeamCity / Build","head_sha":"sha123","status":"in_progress"}
                     ]}""",
                     emptyMap(),
                 )
@@ -421,13 +423,53 @@ class GitHubClientCheckRunsTest {
         }
 
         assertEquals(
-            CheckRunLookup.Found(CheckRunSummary(2, "tcgh:4:hash", "TeamCity / Build", "sha123", CheckRunStatus.IN_PROGRESS)),
+            CheckRunLookup.Found(CheckRunSummary(4, "tcgh:4:hash", "TeamCity / Build", "sha123", CheckRunStatus.IN_PROGRESS)),
             client.findCheckRunByExternalId("token", repo, identity.headSha, identity.checkName, "tcgh:4:hash", "https://api.example"),
         )
         val call = client.calls.single()
         assertTrue(call.url.contains("/commits/sha123/check-runs?"))
         assertTrue(call.url.contains("check_name=TeamCity+%2F+Build"))
         assertTrue(call.url.contains("filter=all&per_page=100&page=1"))
+    }
+
+    @Test
+    fun `lookup remains unresolved when an exact row has an unsupported status`() {
+        val client = StubClient().apply {
+            respond = {
+                HttpResponse(
+                    200,
+                    """{"total_count":1,"check_runs":[
+                      {"id":4,"external_id":"tcgh:4:hash","name":"TeamCity / Build","head_sha":"sha123","status":"requested"}
+                    ]}""",
+                    emptyMap(),
+                )
+            }
+        }
+
+        assertEquals(
+            CheckRunLookup.Unavailable,
+            client.findCheckRunByExternalId("token", repo, identity.headSha, identity.checkName, "tcgh:4:hash", "https://api.example"),
+        )
+    }
+
+    @Test
+    fun `lookup remains unresolved when a potentially exact identity is unreadable`() {
+        val client = StubClient().apply {
+            respond = {
+                HttpResponse(
+                    200,
+                    """{"total_count":1,"check_runs":[
+                      {"id":4,"external_id":"tcgh:4:hash","name":"TeamCity / Build","status":"queued"}
+                    ]}""",
+                    emptyMap(),
+                )
+            }
+        }
+
+        assertEquals(
+            CheckRunLookup.Unavailable,
+            client.findCheckRunByExternalId("token", repo, identity.headSha, identity.checkName, "tcgh:4:hash", "https://api.example"),
+        )
     }
 
     @Test

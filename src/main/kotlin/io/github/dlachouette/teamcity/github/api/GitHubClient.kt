@@ -165,10 +165,9 @@ open class GitHubClient {
                 LOG.warn("GitHub Check Run lookup returned ${resp.code} for ${repo.slug}@$headSha")
                 return CheckRunLookup.Unavailable
             }
-            val parsed = parseCheckRunPage(resp.body) ?: return CheckRunLookup.Unavailable
-            parsed.runs.filterTo(matching) {
-                it.externalId == externalId && it.name == checkName && it.headSha == headSha
-            }
+            val parsed = parseCheckRunPage(resp.body, externalId, checkName, headSha)
+                ?: return CheckRunLookup.Unavailable
+            matching += parsed.runs
             if (parsed.totalCount <= page * 100) {
                 complete = true
                 break
@@ -863,16 +862,73 @@ open class GitHubClient {
             else -> -1
         }
 
-        private fun parseCheckRunPage(json: String): CheckRunPage? {
+        private enum class CheckRunIdentityDisposition { UNRELATED, EXACT, UNRESOLVED }
+
+        private fun parseCheckRunPage(
+            json: String,
+            externalId: String,
+            checkName: String,
+            headSha: String,
+        ): CheckRunPage? {
             return try {
                 val root = MAPPER.readTree(json)
                 val totalCount = root.path("total_count").takeIf { it.canConvertToInt() }?.asInt() ?: return null
                 val array = root.path("check_runs").takeIf { it.isArray } ?: return null
-                val runs = array.map { parseCheckRunNode(it) ?: return null }
+                val runs = mutableListOf<CheckRunSummary>()
+                array.forEach { node ->
+                    when (checkRunIdentityDisposition(node, externalId, checkName, headSha)) {
+                        CheckRunIdentityDisposition.UNRELATED -> Unit
+                        CheckRunIdentityDisposition.UNRESOLVED -> return null
+                        CheckRunIdentityDisposition.EXACT -> runs += parseCheckRunNode(node) ?: return null
+                    }
+                }
                 CheckRunPage(totalCount, runs)
             } catch (_: Exception) {
                 null
             }
+        }
+
+        private fun checkRunIdentityDisposition(
+            node: JsonNode,
+            externalId: String,
+            checkName: String,
+            headSha: String,
+        ): CheckRunIdentityDisposition {
+            if (!node.isObject) return CheckRunIdentityDisposition.UNRESOLVED
+
+            val externalIdNode = node.get("external_id")
+            if (externalIdNode?.isTextual == true) {
+                if (externalIdNode.asText() != externalId) return CheckRunIdentityDisposition.UNRELATED
+
+                val nameNode = node.get("name")
+                val headShaNode = node.get("head_sha")
+                if (nameNode?.isTextual != true || headShaNode?.isTextual != true) {
+                    return CheckRunIdentityDisposition.UNRESOLVED
+                }
+                return if (nameNode.asText() == checkName && headShaNode.asText() == headSha) {
+                    CheckRunIdentityDisposition.EXACT
+                } else {
+                    // A reused correlation key with conflicting immutable identity
+                    // cannot be treated as absence or as a safe match.
+                    CheckRunIdentityDisposition.UNRESOLVED
+                }
+            }
+
+            // GitHub permits external_id to be absent on other check runs. Such
+            // a row cannot be the exact promotion, regardless of its status.
+            if (externalIdNode == null || externalIdNode.isNull) return CheckRunIdentityDisposition.UNRELATED
+
+            // A malformed correlation field could conceal a match. A readable
+            // mismatch in another identity field rules that row out safely.
+            val nameNode = node.get("name")
+            if (nameNode?.isTextual == true && nameNode.asText() != checkName) {
+                return CheckRunIdentityDisposition.UNRELATED
+            }
+            val headShaNode = node.get("head_sha")
+            if (headShaNode?.isTextual == true && headShaNode.asText() != headSha) {
+                return CheckRunIdentityDisposition.UNRELATED
+            }
+            return CheckRunIdentityDisposition.UNRESOLVED
         }
 
         private fun parseCheckRun(json: String): CheckRunSummary? = try {
