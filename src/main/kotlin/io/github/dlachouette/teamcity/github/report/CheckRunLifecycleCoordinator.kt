@@ -93,7 +93,7 @@ class CheckRunLifecycleCoordinator(
         }
         if (!removalVerified()) {
             rollbackPolicyOutcomeLocked(identity)
-            return@withPromotionLock true
+            return@withPromotionLock false
         }
         if (!commitPolicyOutcomeLocked(identity, accessToken, repo, apiBase, label)) {
             LOG.warn("Queue was removed for promotion ${identity.promotionId}; the saved $label Check Run outcome remains pending reconciliation")
@@ -173,9 +173,11 @@ class CheckRunLifecycleCoordinator(
             entry.createPhase
         } else {
             when (entry.createPhase) {
-                CheckRunCreatePhase.ABANDONED,
-                CheckRunCreatePhase.REJECTED,
-                CheckRunCreatePhase.RETRYABLE -> CheckRunCreatePhase.RESERVED
+                // ABANDONED is a local tombstone for a create known not to
+                // have produced a remote run. REJECTED, by contrast, may be
+                // a permanent 4xx; keep it closed. RETRYABLE remains safe to
+                // POST only after resolveUnassigned performs its exact lookup.
+                CheckRunCreatePhase.ABANDONED -> CheckRunCreatePhase.RESERVED
                 else -> entry.createPhase
             }
         }

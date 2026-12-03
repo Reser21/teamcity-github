@@ -116,7 +116,7 @@ class DraftCheckRunReporter(
     }
 }
 
-    // Reasons surfaced by `postSkippedCheckRun`. Each maps to a fixed
+// Reasons surfaced by `postSkippedCheckRun`. Each maps to a fixed
 // title + summary template so the GitHub UI's "Checks" panel shows
 // a consistent message and the user can tell apart draft-deferred
 // skips from branch-out-of-scope skips at a glance.

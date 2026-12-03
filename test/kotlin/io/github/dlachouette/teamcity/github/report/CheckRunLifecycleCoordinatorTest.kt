@@ -11,13 +11,18 @@ import io.github.dlachouette.teamcity.github.api.CheckRunSummary
 import io.github.dlachouette.teamcity.github.api.CheckRunUpdateResult
 import io.github.dlachouette.teamcity.github.api.GitHubClient
 import io.github.dlachouette.teamcity.github.api.RepoCoords
+import io.github.dlachouette.teamcity.github.queue.DraftBuildQueueCleaner
+import jetbrains.buildServer.serverSide.BuildPromotion
+import jetbrains.buildServer.serverSide.SBuild
 import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.lang.reflect.Proxy
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -221,6 +226,8 @@ class CheckRunLifecycleCoordinatorTest {
         val terminal = request(CheckRunStatus.COMPLETED, "Passed", CheckRunConclusion.SUCCESS)
 
         assertFalse(coordinator.publish(identity, "token", repo, terminal, "api", "terminal while unauthorized"))
+        assertTrue(coordinator.deferUntilOutcome(identity))
+        assertEquals(CheckRunCreatePhase.RETRYABLE, registry.entry(identity.promotionId)?.createPhase)
         assertTrue(coordinator.publish(identity, "restored-token", repo, terminal, "api", "terminal after authorization"))
 
         assertEquals(2, fake.lookups.size)
@@ -232,7 +239,7 @@ class CheckRunLifecycleCoordinatorTest {
     }
 
     @Test
-    fun `permanent validation rejection is not replayed after a later event`(@TempDir tmp: Path) {
+    fun `permanent validation rejection stays closed through deferral and terminal reconciliation`(@TempDir tmp: Path) {
         val fake = FakeGitHubClient().apply {
             createHandler = { CheckRunCreateResult.Rejected(422, retryable = false) }
         }
@@ -242,8 +249,19 @@ class CheckRunLifecycleCoordinatorTest {
         val queued = request(CheckRunStatus.QUEUED, "Queued")
 
         assertFalse(coordinator.publish(identity, "token", repo, queued, "api", "invalid create"))
+        assertTrue(coordinator.deferUntilOutcome(identity))
+        assertEquals(CheckRunCreatePhase.REJECTED, registry.entry(identity.promotionId)?.createPhase)
         fake.createHandler = { CheckRunCreateResult.Created(822) }
-        assertFalse(coordinator.publish(identity, "token", repo, queued, "api", "later callback"))
+        assertFalse(
+            coordinator.publish(
+                identity,
+                "token",
+                repo,
+                request(CheckRunStatus.COMPLETED, "Failed", CheckRunConclusion.FAILURE),
+                "api",
+                "terminal reconciliation",
+            ),
+        )
 
         assertEquals(CheckRunCreatePhase.REJECTED, registry.entry(identity.promotionId)?.createPhase)
         assertEquals(1, fake.creates.size)
@@ -299,6 +317,7 @@ class CheckRunLifecycleCoordinatorTest {
         val recoveredRegistry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
         val remote = FakeGitHubClient()
         val recovered = CheckRunLifecycleCoordinator(recoveredRegistry, remote)
+        assertEquals(BuildPromotionLookup.Missing, lookupBuildPromotion { null })
         assertTrue(recovered.commitPolicyOutcome(identity, "token", repo, "api", "policy-outcome/reconciliation"))
 
         assertEquals(1, remote.creates.size)
@@ -306,6 +325,58 @@ class CheckRunLifecycleCoordinatorTest {
         assertEquals("Skipped: draft PR", remote.creates.single().outputTitle)
         assertEquals(CheckRunCreatePhase.COMPLETED, recoveredRegistry.entry(identity.promotionId)?.createPhase)
         assertTrue(recoveredRegistry.entry(identity.promotionId)?.policyOutcome?.committed == true)
+    }
+
+    @Test
+    fun `prepared outcome survives lookup failure and own finished failure wins after restart`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val originalRegistry = OpenCheckRunRegistry(file)
+        val original = CheckRunLifecycleCoordinator(originalRegistry, FakeGitHubClient())
+        val identity = identity(75)
+        assertTrue(original.preparePolicyOutcome(identity, skippedPolicyOutcome()))
+
+        val recoveredRegistry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val remote = FakeGitHubClient()
+        val recovered = CheckRunLifecycleCoordinator(recoveredRegistry, remote)
+        val lookupFailure = lookupBuildPromotion { throw IllegalStateException("temporary lookup failure") }
+        assertTrue(lookupFailure is BuildPromotionLookup.Unavailable)
+        assertFalse(recoveredRegistry.entry(identity.promotionId)?.policyOutcome?.committed ?: true)
+        assertTrue(remote.creates.isEmpty())
+
+        lateinit var promotion: BuildPromotion
+        val ownBuild = interfaceProxy(SBuild::class.java) { method ->
+            when (method) {
+                "getBuildPromotion" -> promotion
+                "isFinished" -> true
+                else -> null
+            }
+        }
+        promotion = interfaceProxy(BuildPromotion::class.java) { method ->
+            when (method) {
+                "getId" -> identity.promotionId
+                "getQueuedBuild" -> null
+                "getAssociatedBuild" -> ownBuild
+                else -> null
+            }
+        }
+        val found = lookupBuildPromotion { promotion } as BuildPromotionLookup.Found
+        assertFalse(DraftBuildQueueCleaner.removalCompletedBeforeOwnBuild(found.promotion))
+        assertTrue(recovered.rollbackPolicyOutcome(identity))
+        assertTrue(
+            recovered.publish(
+                identity,
+                "token",
+                repo,
+                request(CheckRunStatus.COMPLETED, "Build failed", CheckRunConclusion.FAILURE),
+                "api",
+                "reconciled own failure",
+            ),
+        )
+
+        assertNull(recoveredRegistry.entry(identity.promotionId)?.policyOutcome)
+        assertEquals(1, remote.creates.size)
+        assertEquals(CheckRunConclusion.FAILURE, remote.creates.single().conclusion)
+        assertTrue(remote.updates.isEmpty())
     }
 
     @Test
@@ -382,7 +453,7 @@ class CheckRunLifecycleCoordinatorTest {
         val identity = identity(73)
         var ownBuildStarted = false
 
-        assertTrue(
+        assertFalse(
             coordinator.removeWithPolicyOutcome(
                 identity,
                 skippedPolicyOutcome(),
@@ -400,6 +471,65 @@ class CheckRunLifecycleCoordinatorTest {
         assertEquals(1, fake.creates.size)
         assertEquals(CheckRunStatus.IN_PROGRESS, fake.creates.single().status)
         assertEquals(null, fake.creates.single().conclusion)
+        assertTrue(fake.updates.isEmpty())
+    }
+
+    @Test
+    fun `same-promotion finished failure beats a cleaner skip at the real queue outcome boundary`(@TempDir tmp: Path) {
+        val fake = FakeGitHubClient()
+        val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile())
+        val coordinator = CheckRunLifecycleCoordinator(registry, fake)
+        val identity = identity(74)
+        val failure = request(CheckRunStatus.COMPLETED, "Build failed", CheckRunConclusion.FAILURE)
+        lateinit var promotion: BuildPromotion
+        val ownFinishedBuild = interfaceProxy(SBuild::class.java) { method ->
+            when (method) {
+                "getBuildPromotion" -> promotion
+                "isFinished" -> true
+                else -> null
+            }
+        }
+        promotion = interfaceProxy(BuildPromotion::class.java) { method ->
+            when (method) {
+                "getId" -> identity.promotionId
+                "getQueuedBuild" -> null
+                "getAssociatedBuild" -> ownFinishedBuild
+                else -> null
+            }
+        }
+
+        assertEquals(
+            QueueRemovalAction.REPORT_OWN_OUTCOME,
+            BuildStatusCheckRunPublisher.decideQueueRemoval(
+                associatedPresent = true,
+                associatedFinished = true,
+                associatedIsOwn = true,
+                removedByUser = false,
+            ),
+        )
+        assertFalse(DraftBuildQueueCleaner.removalCompletedBeforeOwnBuild(promotion))
+
+        val policyCommitted = coordinator.removeWithPolicyOutcome(
+            identity,
+            skippedPolicyOutcome(),
+            "token",
+            repo,
+            "api",
+            "filtered skip",
+            removeFromQueue = {
+                // The publisher's same-promotion failure callback arrives while
+                // the cleaner's prepared intent temporarily owns the row.
+                assertFalse(coordinator.publish(identity, "token", repo, failure, "api", "failed-to-start callback"))
+            },
+            removalVerified = { DraftBuildQueueCleaner.removalCompletedBeforeOwnBuild(promotion) },
+        )
+
+        assertFalse(policyCommitted)
+        assertNull(registry.entry(identity.promotionId)?.policyOutcome)
+        assertTrue(coordinator.publish(identity, "token", repo, failure, "api", "reconciled own failure"))
+        assertEquals(1, fake.creates.size)
+        assertEquals(CheckRunConclusion.FAILURE, fake.creates.single().conclusion)
+        assertEquals("Build failed", fake.creates.single().outputTitle)
         assertTrue(fake.updates.isEmpty())
     }
 
@@ -746,6 +876,17 @@ class CheckRunLifecycleCoordinatorTest {
         verifiedBuildId = 9876,
         verifiedBuildNumber = "#123",
     )
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> interfaceProxy(type: Class<T>, answer: (String) -> Any?): T =
+        Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
+            when (method.name) {
+                "toString" -> "${type.simpleName} test proxy"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.firstOrNull()
+                else -> answer(method.name)
+            }
+        } as T
 
     private class FakeGitHubClient : GitHubClient() {
         val creates = CopyOnWriteArrayList<CheckRunRequest>()

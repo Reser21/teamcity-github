@@ -198,10 +198,13 @@ class DraftBuildQueueCleaner(
         // remove.
         fun stillQueued(inQueue: Boolean, started: Boolean): Boolean = inQueue && !started
 
-        private fun removalCompletedBeforeOwnBuild(promotion: jetbrains.buildServer.serverSide.BuildPromotion): Boolean {
+        internal fun removalCompletedBeforeOwnBuild(promotion: jetbrains.buildServer.serverSide.BuildPromotion): Boolean {
             if (promotion.queuedBuild != null) return false
             val associated = promotion.associatedBuild ?: return true
-            return associated.buildPromotion.id != promotion.id || associated.isFinished
+            // An associated build from this same promotion owns the result,
+            // including a finished failure-to-start/dependency failure. A
+            // policy skip or reuse must not overwrite that observed outcome.
+            return associated.buildPromotion.id != promotion.id
         }
     }
 }

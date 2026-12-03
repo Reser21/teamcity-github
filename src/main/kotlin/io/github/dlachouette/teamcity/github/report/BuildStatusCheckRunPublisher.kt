@@ -43,6 +43,19 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
+internal sealed interface BuildPromotionLookup {
+    data class Found(val promotion: BuildPromotion) : BuildPromotionLookup
+    data object Missing : BuildPromotionLookup
+    data class Unavailable(val error: Exception) : BuildPromotionLookup
+}
+
+internal fun lookupBuildPromotion(lookup: () -> BuildPromotion?): BuildPromotionLookup =
+    try {
+        lookup()?.let { BuildPromotionLookup.Found(it) } ?: BuildPromotionLookup.Missing
+    } catch (e: Exception) {
+        BuildPromotionLookup.Unavailable(e)
+    }
+
 // Publishes a Check Run to GitHub at every lifecycle transition for
 // an opted-in PR build:
 //   - buildTypeAddedToQueue   -> status=queued, "Queued"
@@ -241,7 +254,10 @@ class BuildStatusCheckRunPublisher(
             removalVerified = removalVerified,
         )
         if (!published) {
-            LOG.warn("Could not durably coordinate $label Check Run for promotion $promotionId; queue item was retained")
+            LOG.warn(
+                "Could not commit the $label Check Run outcome for promotion $promotionId; " +
+                    "queue ownership or outcome changed, so no policy result was treated as authoritative",
+            )
             return false
         }
         if (access == null) {
@@ -648,10 +664,18 @@ class BuildStatusCheckRunPublisher(
         var concluded = 0
         entries.forEach { entry ->
             var currentEntry = entry
-            val promotion = try {
+            val promotion = when (val lookup = lookupBuildPromotion {
                 buildPromotionManager.findPromotionById(entry.promotionId)
-            } catch (e: Exception) {
-                null
+            }) {
+                is BuildPromotionLookup.Found -> lookup.promotion
+                BuildPromotionLookup.Missing -> null
+                is BuildPromotionLookup.Unavailable -> {
+                    LOG.warn(
+                        "Cannot reconcile Check Run for promotion ${entry.promotionId}: TeamCity lookup failed; preserving its state for a later sweep",
+                        lookup.error,
+                    )
+                    return@forEach
+                }
             }
             val associated = promotion?.associatedBuild
             val action = decideReconcile(
