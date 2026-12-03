@@ -7,11 +7,26 @@ import com.intellij.openapi.diagnostic.Logger
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
+import java.net.http.HttpTimeoutException
 import java.net.http.HttpResponse as JdkHttpResponse
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+
+internal interface HttpExchange {
+    @Throws(InterruptedException::class, ExecutionException::class, TimeoutException::class)
+    fun await(timeoutNanos: Long): HttpResponse
+
+    fun cancel()
+}
+
+internal fun interface HttpTransport {
+    fun start(request: HttpRequest): HttpExchange
+}
 
 open class GitHubClient {
 
@@ -28,6 +43,10 @@ open class GitHubClient {
 
     // Injectable so tests never actually sleep.
     var sleeper: (Long) -> Unit = { ms -> if (ms > 0) Thread.sleep(ms) }
+
+    // Injectable at the exchange boundary so timeout and cancellation behavior
+    // can be verified without opening a network connection.
+    internal var httpTransport: HttpTransport = DEFAULT_HTTP_TRANSPORT
 
     open fun getPr(
         accessToken: String,
@@ -483,14 +502,25 @@ open class GitHubClient {
                     HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8)
                 }
                 val request = builder.method(method, body).build()
-                val response = HTTP_CLIENT.send(request, JdkHttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-                val result = HttpResponse(code = response.statusCode(), body = response.body(), headers = response.headers().map())
-                if (!method.equals("GET", ignoreCase = true) || response.statusCode() !in REDIRECT_STATUSES ||
+                val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(READ_TIMEOUT_MS.toLong())
+                val exchange = httpTransport.start(request)
+                val result = try {
+                    val remainingNanos = deadlineNanos - System.nanoTime()
+                    if (remainingNanos <= 0) throw TimeoutException("HTTP response deadline expired")
+                    exchange.await(remainingNanos)
+                } catch (e: TimeoutException) {
+                    exchange.cancel()
+                    throw e
+                } catch (e: InterruptedException) {
+                    exchange.cancel()
+                    throw e
+                }
+                if (!method.equals("GET", ignoreCase = true) || result.code !in REDIRECT_STATUSES ||
                     redirectsFollowed >= MAX_SAME_ORIGIN_REDIRECTS
                 ) {
                     return result
                 }
-                val location = response.headers().firstValue("Location").orElse(null) ?: return result
+                val location = result.header("Location") ?: return result
                 val destination = runCatching { requestUri.resolve(location).normalize() }.getOrNull() ?: return result
                 if (!sameOrigin(initialUri, destination) || destination.rawUserInfo != null || destination.rawFragment != null) {
                     return result
@@ -499,6 +529,9 @@ open class GitHubClient {
                 requestUri = destination
                 redirectsFollowed++
             }
+        } catch (e: TimeoutException) {
+            LOG.warn("HTTP $method $urlSpec timed out waiting for the full response")
+            return null
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             LOG.warn("HTTP $method $urlSpec was interrupted")
@@ -525,6 +558,34 @@ open class GitHubClient {
             .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT_MS.toLong()))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build()
+
+        private val DEFAULT_HTTP_TRANSPORT = HttpTransport { request ->
+            val response = HTTP_CLIENT.sendAsync(request, JdkHttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            object : HttpExchange {
+                override fun await(timeoutNanos: Long): HttpResponse {
+                    return try {
+                        val completed = response.get(timeoutNanos, TimeUnit.NANOSECONDS)
+                        HttpResponse(
+                            code = completed.statusCode(),
+                            body = completed.body(),
+                            headers = completed.headers().map(),
+                        )
+                    } catch (e: ExecutionException) {
+                        val cause = e.cause
+                        if (cause is HttpTimeoutException) {
+                            val timeout = TimeoutException("HTTP request timed out")
+                            timeout.initCause(cause)
+                            throw timeout
+                        }
+                        throw e
+                    }
+                }
+
+                override fun cancel() {
+                    response.cancel(true)
+                }
+            }
+        }
 
         const val DEFAULT_MAX_ATTEMPTS: Int = 3
         const val DEFAULT_BASE_DELAY_MS: Long = 500L

@@ -13,6 +13,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Policy-approved queue skips and verified-success reuse now persist their per-promotion outcome before removal and finish through the same Check Run lifecycle, including after restart; webhook-only skips still publish without a promotion.
 - Explicit 401/403 Check Run create rejections can recover on a later lifecycle or reconciliation event after the exact `external_id` lookup; other permanent 4xx responses remain closed to retry.
 - Redirects are followed only for read-only GitHub requests on the same origin, with a five-hop limit.
+- GitHub HTTP calls now enforce the response deadline through full body delivery and request exchange cancellation on expiry; ambiguous Check Run writes remain uncertain and are not replayed.
 
 ## [1.11.0] - 2026-10-06
 

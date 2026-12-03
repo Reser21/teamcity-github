@@ -844,12 +844,15 @@ omit `head_sha`, `name` and `external_id` so the run's identity stays fixed.
 After restart, reconciliation resumes a still-queued create only when the
 registry proves that POST never started or GitHub explicitly rejected it; an
 uncertain create remains lookup-only.
-The transport uses Java 21's built-in HTTP client with the bridge's connection
-and request timeouts, API-version and authentication headers, full response
-bodies, and existing retry rules. Read-only requests may follow up to five
-same-origin redirects. Create and update writes are not redirected, and a
-cross-origin redirect is not followed, so the bearer token stays on its
-configured origin.
+The transport uses Java 21's built-in HTTP client with a 5-second connection
+timeout and a 10-second deadline through complete response-body delivery, plus
+API-version and authentication headers and the existing retry rules. The
+client requests exchange cancellation when that deadline expires or the
+waiting thread is interrupted; expired Check Run writes remain uncertain and
+are not replayed.
+Read-only requests may follow up to five same-origin redirects. Create and
+update writes are not redirected, and a cross-origin redirect is not followed,
+so the bearer token stays on its configured origin.
 
 | Event | Check Run `status` | Check Run `conclusion` | `output.title` |
 |---|---|---|---|

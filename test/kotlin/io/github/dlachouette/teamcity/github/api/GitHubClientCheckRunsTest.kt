@@ -4,8 +4,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
 import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import java.net.InetSocketAddress
+import java.net.http.HttpRequest
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -184,6 +187,88 @@ class GitHubClientCheckRunsTest {
             assertEquals("cancelled", patchBody.path("conclusion").asText())
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun `full response deadline cancels expired create and update without retry`() {
+        val createExchange = FakeExchange(failure = TimeoutException("synthetic response deadline"))
+        val updateExchange = FakeExchange(failure = TimeoutException("synthetic response deadline"))
+        val transport = RecordingTransport { request ->
+            when (request.method()) {
+                "POST" -> createExchange
+                "PATCH" -> updateExchange
+                else -> error("unexpected ${request.method()} request")
+            }
+        }
+        var sleeps = 0
+        val client = GitHubClient().apply {
+            httpTransport = transport
+            maxAttempts = 3
+            sleeper = { sleeps++ }
+        }
+        val create = request(CheckRunStatus.QUEUED).copy(externalId = "tcgh:deadline:create")
+        val update = request(CheckRunStatus.COMPLETED).copy(conclusion = CheckRunConclusion.CANCELLED)
+
+        assertEquals(
+            CheckRunCreateResult.Uncertain,
+            client.createCheckRun("test-token", repo, create, "https://api.example"),
+        )
+        assertEquals(
+            CheckRunUpdateResult.Uncertain,
+            client.updateCheckRun("test-token", repo, 987654321L, update, "https://api.example"),
+        )
+
+        val deadlineNanos = TimeUnit.MILLISECONDS.toNanos(GitHubClient.READ_TIMEOUT_MS.toLong())
+        assertEquals(listOf("POST", "PATCH"), transport.requests.map { it.method() })
+        assertEquals(1, createExchange.cancellations)
+        assertEquals(1, updateExchange.cancellations)
+        assertTrue(createExchange.awaitTimeoutNanos!! in 1L..deadlineNanos)
+        assertTrue(updateExchange.awaitTimeoutNanos!! in 1L..deadlineNanos)
+        assertEquals(0, sleeps, "uncertain create and update requests must not be replayed")
+    }
+
+    @Test
+    fun `injected transport parses a successful create response body`() {
+        val exchange = FakeExchange(
+            response = HttpResponse(201, """{"id":456,"status":"queued"}""", emptyMap()),
+        )
+        val transport = RecordingTransport { exchange }
+        val client = GitHubClient().apply { httpTransport = transport }
+
+        val result = client.createCheckRun(
+            "test-token",
+            repo,
+            request(CheckRunStatus.QUEUED).copy(externalId = "tcgh:synthetic:success"),
+            "https://api.example",
+        )
+
+        assertEquals(CheckRunCreateResult.Created(456), result)
+        assertEquals(listOf("POST"), transport.requests.map { it.method() })
+        assertEquals(0, exchange.cancellations)
+    }
+
+    @Test
+    fun `interrupted full response wait cancels exchange and preserves interrupt status`() {
+        val priorInterrupt = Thread.interrupted()
+        val exchange = FakeExchange(failure = InterruptedException("synthetic interruption"))
+        val client = GitHubClient().apply { httpTransport = RecordingTransport { exchange } }
+
+        try {
+            assertEquals(
+                CheckRunCreateResult.Uncertain,
+                client.createCheckRun(
+                    "test-token",
+                    repo,
+                    request(CheckRunStatus.QUEUED).copy(externalId = "tcgh:deadline:interrupted"),
+                    "https://api.example",
+                ),
+            )
+            assertEquals(1, exchange.cancellations)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+            if (priorInterrupt) Thread.currentThread().interrupt()
         }
     }
 
@@ -377,6 +462,37 @@ class GitHubClientCheckRunsTest {
         val apiVersion: String?,
         val contentType: String?,
     )
+
+    private class RecordingTransport(
+        private val exchangeFor: (HttpRequest) -> HttpExchange,
+    ) : HttpTransport {
+        val requests = mutableListOf<HttpRequest>()
+
+        override fun start(request: HttpRequest): HttpExchange {
+            requests += request
+            return exchangeFor(request)
+        }
+    }
+
+    private class FakeExchange(
+        private val response: HttpResponse? = null,
+        private val failure: Exception? = null,
+    ) : HttpExchange {
+        var awaitTimeoutNanos: Long? = null
+            private set
+        var cancellations: Int = 0
+            private set
+
+        override fun await(timeoutNanos: Long): HttpResponse {
+            awaitTimeoutNanos = timeoutNanos
+            failure?.let { throw it }
+            return response ?: error("A synthetic response or failure is required")
+        }
+
+        override fun cancel() {
+            cancellations++
+        }
+    }
 
     private class RealRequestClient : GitHubClient() {
         fun sendRaw(method: String, url: String, token: String?, body: String? = null) = request(method, url, token, body)
