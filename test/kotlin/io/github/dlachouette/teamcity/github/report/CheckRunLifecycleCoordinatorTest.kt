@@ -690,8 +690,8 @@ class CheckRunLifecycleCoordinatorTest {
         val identity = identity(56)
 
         assertTrue(coordinator.deferUntilOutcome(identity))
-        assertTrue(coordinator.publish(identity, "token", repo, request(CheckRunStatus.QUEUED, "Late queued"), "api", "late queued callback"))
-        assertTrue(coordinator.publish(identity, "token", repo, request(CheckRunStatus.IN_PROGRESS, "Late started"), "api", "late start callback"))
+        assertTrue(coordinator.enqueuePublication(identity, repo, request(CheckRunStatus.QUEUED, "Late queued"), "late queued callback"))
+        assertTrue(coordinator.enqueuePublication(identity, repo, request(CheckRunStatus.IN_PROGRESS, "Late started"), "late start callback"))
 
         assertTrue(fake.creates.isEmpty())
         assertEquals(CheckRunStatus.COMPLETED, registry.entry(identity.promotionId)?.desiredStatus)

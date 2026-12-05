@@ -15,7 +15,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Redirects are followed only for read-only GitHub requests on the same origin, with a five-hop limit.
 - GitHub HTTP calls now enforce the response deadline through full body delivery and request exchange cancellation on expiry; ambiguous Check Run writes remain uncertain and are not replayed.
 - Check Run recovery filters unrelated runs by readable identity before parsing lifecycle status; exact or potentially matching rows with unsupported or unreadable fields remain unresolved.
-- Webhook-only skipped Check Runs retain their deduplication key after an uncertain create response; an explicit rejection releases it for a later retry.
+- Webhook-only skipped and reused-success Check Runs retain their deduplication key after an uncertain create response; retryable explicit rejections use the shared backoff worker, while a permanent rejection releases the key for a later webhook.
+- Check Run callbacks now durably queue publication requests for bounded workers; GitHub HTTP and credential resolution run off callback threads, terminal intents survive saturation and restart, and uncertain creates remain lookup-only. Webhook-only skipped and reused-success rows use durable deduplication without `external_id` recovery.
 
 ## [1.11.0] - 2026-10-06
 

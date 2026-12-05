@@ -30,7 +30,7 @@ class OpenCheckRunRegistryTest {
             registry.snapshot(),
         )
         assertTrue(registry.flush())
-        assertTrue(file.readText().startsWith("v2\t"))
+        assertTrue(file.readText().startsWith("v5\t"))
 
         val reloaded = OpenCheckRunRegistry(file, now = { 123 }).also { assertTrue(it.load()) }
         assertEquals(registry.snapshot(), reloaded.snapshot())
@@ -136,12 +136,12 @@ class OpenCheckRunRegistryTest {
             assertTrue(registry.flush())
         }
 
-        assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, file.readLines().count { it.startsWith("v2\t") })
+        assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, file.readLines().count { it.startsWith("v5\t") })
         assertTrue(file.readLines().last().startsWith("v3\tN\t"), "the snapshot preserves its installation namespace")
 
         assertTrue(registry.save(OpenCheckRunRegistry.Entry(1, "Bt_1", "updated-sha", 1)))
         assertTrue(registry.flush())
-        assertTrue(file.readLines().last().startsWith("v3\tU\t"), "a single changed row is appended")
+        assertTrue(file.readLines().last().startsWith("v4\tU\t"), "a single changed row is appended")
 
         val reloaded = OpenCheckRunRegistry(file, now = { 1_000 }).also { assertTrue(it.load()) }
         assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, reloaded.size())
