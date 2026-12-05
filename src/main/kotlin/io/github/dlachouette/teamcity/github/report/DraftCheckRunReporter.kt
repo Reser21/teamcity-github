@@ -2,33 +2,26 @@ package io.github.dlachouette.teamcity.github.report
 
 import com.intellij.openapi.diagnostic.Logger
 import io.github.dlachouette.teamcity.github.api.CheckRunConclusion
-import io.github.dlachouette.teamcity.github.api.CheckRunCreateResult
 import io.github.dlachouette.teamcity.github.api.CheckRunRequest
 import io.github.dlachouette.teamcity.github.api.CheckRunStatus
-import io.github.dlachouette.teamcity.github.api.GitHubClient
-import io.github.dlachouette.teamcity.github.api.TokenResolver
 import io.github.dlachouette.teamcity.github.feature.BridgeFeatureConfig
 import jetbrains.buildServer.serverSide.SBuild
 import jetbrains.buildServer.serverSide.SBuildType
 import jetbrains.buildServer.serverSide.WebLinks
-import java.util.concurrent.ConcurrentHashMap
 
 // Posts webhook-only "Skipped: …" Check Runs when a policy decision has
 // no TeamCity promotion identity to attach to. Queue-cleaner outcomes use
 // the durable promotion lifecycle owned by BuildStatusCheckRunPublisher.
 //
-// Idempotent via a per-(sha, BT) dedup set, so webhook retries for the
-// same SHA emit at most one Check Run per BuildType after a confirmed or
-// ambiguous create. Only an explicit GitHub rejection releases the key,
-// because that response proves no Check Run was accepted.
+// Idempotent via a durable per-(sha, BuildType) key shared by skipped and
+// reused-success webhook outcomes. Since these standalone requests have no
+// external_id, an ambiguous create keeps the key closed after restart; only
+// a permanent explicit rejection releases it. Retryable explicit rejections
+// keep the intent for the shared worker's safe backoff retry.
 class DraftCheckRunReporter(
-    private val tokenResolver: TokenResolver,
-    private val gitHubClient: GitHubClient,
     private val webLinks: WebLinks,
-    private val serverSettings: io.github.dlachouette.teamcity.github.config.BridgeServerSettings,
+    private val checkRunPublisher: BuildStatusCheckRunPublisher,
 ) {
-
-    private val skipCheckRunDeduplicator = StandaloneCheckRunDeduplicator()
 
     fun postSkippedCheckRun(
         buildType: SBuildType,
@@ -41,13 +34,6 @@ class DraftCheckRunReporter(
         if (!config.publishChecks || config.repo.slug.isBlank()) return false
         if (!config.prTriggerEnabled) return false
         if (headSha.isBlank()) return false
-        if (!serverSettings.isRepoAllowed(config.repo.slug)) return false
-        if (serverSettings.dryRun()) {
-            LOG.info("[dry-run] would post Skipped (${reason.name}) Check Run for ${config.repo.slug}@$headSha")
-            return false
-        }
-
-        val access = tokenResolver.resolveAccessToken(buildType.project, config.connectionId, config.repo) ?: return false
 
         val detailsUrl = safeUrl { webLinks.getConfigurationHomePageUrl(buildType) }
 
@@ -62,30 +48,17 @@ class DraftCheckRunReporter(
             detailsUrl = detailsUrl,
         )
 
-        val dedupKey = headSha to buildType.externalId
-        val result = skipCheckRunDeduplicator.postOnce(dedupKey) {
-            gitHubClient.createCheckRun(access.token, config.repo, request, access.apiBase)
-        } ?: return false
-        return when (result) {
-            is CheckRunCreateResult.Created -> {
-                LOG.info("Posted Skipped Check Run for ${config.repo.slug}@$headSha (${buildType.externalId}) — reason=${reason.name}")
-                true
-            }
-            CheckRunCreateResult.Uncertain -> {
-                LOG.warn(
-                    "Skipped Check Run POST outcome is uncertain for ${config.repo.slug}@$headSha " +
-                        "(${buildType.externalId}); duplicate webhook posts will be suppressed"
-                )
-                false
-            }
-            is CheckRunCreateResult.Rejected -> {
-                LOG.warn(
-                    "Skipped Check Run POST was rejected with HTTP ${result.statusCode} " +
-                        "(retryable=${result.retryable}) for ${config.repo.slug}@$headSha (${buildType.externalId})"
-                )
-                false
-            }
+        val queued = checkRunPublisher.enqueueStandaloneCheckRun(
+            buildType = buildType,
+            config = config,
+            request = request,
+            kind = CheckRunPublicationKind.STANDALONE_SKIP,
+            label = "webhook/skipped/${reason.name.lowercase()}",
+        )
+        if (queued) {
+            LOG.info("Queued durable Skipped Check Run for ${config.repo.slug}@$headSha (${buildType.externalId}) — reason=${reason.name}")
         }
+        return queued
     }
 
     // Report the success reused for a queued build that was dropped as
@@ -98,12 +71,6 @@ class DraftCheckRunReporter(
         reused: SBuild,
     ): Boolean {
         if (!config.publishChecks || config.repo.slug.isBlank() || headSha.isBlank()) return false
-        if (!serverSettings.isRepoAllowed(config.repo.slug)) return false
-        if (serverSettings.dryRun()) {
-            LOG.info("[dry-run] would republish success of #${reused.buildNumber} for ${config.repo.slug}@$headSha")
-            return false
-        }
-        val access = tokenResolver.resolveAccessToken(buildType.project, config.connectionId, config.repo) ?: return false
 
         val request = CheckRunRequest(
             name = checkRunName(buildType),
@@ -115,31 +82,19 @@ class DraftCheckRunReporter(
                 "the queued build was dropped instead of reproducing a known result.",
             detailsUrl = safeUrl { webLinks.getViewResultsUrl(reused) },
         )
-        val ok = gitHubClient.createCheckRun(access.token, config.repo, request, access.apiBase) is CheckRunCreateResult.Created
-        if (ok) LOG.info("Republished success of #${reused.buildNumber} for ${config.repo.slug}@$headSha (${buildType.externalId})")
-        else LOG.warn("Reused-success Check Run POST failed for ${config.repo.slug}@$headSha (${buildType.externalId})")
-        return ok
+        val queued = checkRunPublisher.enqueueStandaloneCheckRun(
+            buildType = buildType,
+            config = config,
+            request = request,
+            kind = CheckRunPublicationKind.STANDALONE_REUSE,
+            label = "webhook/reused-success",
+        )
+        if (queued) LOG.info("Queued durable reused-success Check Run for ${config.repo.slug}@$headSha (${buildType.externalId})")
+        return queued
     }
 
     companion object {
         private val LOG = Logger.getInstance(DraftCheckRunReporter::class.java.name)
-    }
-}
-
-/**
- * Deduplicates webhook-only Check Run creates, which have no promotion row to
- * recover from after a callback retry. An uncertain result keeps its key: GitHub
- * may have accepted the POST before the response was lost. A returned rejection
- * proves the POST was not accepted and releases the key for a later retry.
- */
-internal class StandaloneCheckRunDeduplicator {
-    private val posted = ConcurrentHashMap.newKeySet<Pair<String, String>>()
-
-    fun postOnce(key: Pair<String, String>, create: () -> CheckRunCreateResult): CheckRunCreateResult? {
-        if (!posted.add(key)) return null
-        val result = create()
-        if (result is CheckRunCreateResult.Rejected) posted.remove(key)
-        return result
     }
 }
 

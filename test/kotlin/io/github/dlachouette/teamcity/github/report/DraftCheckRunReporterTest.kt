@@ -1,60 +1,118 @@
 package io.github.dlachouette.teamcity.github.report
 
-import io.github.dlachouette.teamcity.github.api.CheckRunCreateResult
+import io.github.dlachouette.teamcity.github.api.CheckRunConclusion
+import io.github.dlachouette.teamcity.github.api.CheckRunRequest
+import io.github.dlachouette.teamcity.github.api.CheckRunStatus
+import io.github.dlachouette.teamcity.github.api.RepoCoords
+import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
 
 class DraftCheckRunReporterTest {
-    private val key = "sha123" to "build-type-7"
+    init { LoggerBootstrap.install() }
 
     @Test
-    fun `accepted skip with a lost response stays deduplicated on webhook retry`() {
-        val deduplicator = StandaloneCheckRunDeduplicator()
-        val github = FakeGitHubClient(listOf(CheckRunCreateResult.Uncertain, CheckRunCreateResult.Created(42)))
+    fun `standalone skip dedup survives restart and is shared with reused success`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val identity = identity()
+        val skip = request(CheckRunConclusion.SKIPPED)
+        val firstRegistry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val first = StandaloneCheckRunDeduplicator(firstRegistry)
 
-        val first = deduplicator.postOnce(key, github::postSkippedRun)
-        val duplicate = deduplicator.postOnce(key, github::postSkippedRun)
+        assertTrue(first.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_SKIP, skip, "webhook/skipped/draft"))
+        val stored = firstRegistry.snapshot().single()
+        assertNull(stored.externalId, "standalone webhook rows do not have a safe external_id recovery key")
+        assertEquals(CheckRunPublicationAction.PUBLISH, stored.publicationIntent?.action)
 
-        assertEquals(CheckRunCreateResult.Uncertain, first)
-        assertNull(duplicate)
-        assertEquals(1, github.postAttempts)
-        assertEquals(listOf(1001L), github.remoteCheckRunIds)
-    }
+        val restartedRegistry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val restarted = StandaloneCheckRunDeduplicator(restartedRegistry)
+        val reused = request(CheckRunConclusion.SUCCESS)
 
-    @Test
-    fun `known retryable rejection releases the key for a later skip retry`() {
-        val deduplicator = StandaloneCheckRunDeduplicator()
-        val github = FakeGitHubClient(
-            listOf(
-                CheckRunCreateResult.Rejected(statusCode = 429, retryable = true),
-                CheckRunCreateResult.Created(42),
-            )
+        assertFalse(
+            restarted.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_REUSE, reused, "webhook/reused-success"),
+            "one standalone Check Run per BuildType and SHA is preserved across outcome kinds",
         )
-
-        val first = deduplicator.postOnce(key, github::postSkippedRun)
-        val retry = deduplicator.postOnce(key, github::postSkippedRun)
-
-        assertEquals(CheckRunCreateResult.Rejected(statusCode = 429, retryable = true), first)
-        assertEquals(CheckRunCreateResult.Created(42), retry)
-        assertEquals(2, github.postAttempts)
-        assertEquals(listOf(42L), github.remoteCheckRunIds)
+        assertEquals(1, restartedRegistry.snapshot().size)
+        assertEquals(CheckRunPublicationKind.STANDALONE_SKIP, restartedRegistry.snapshot().single().publicationKind)
     }
 
-    private class FakeGitHubClient(private val responses: List<CheckRunCreateResult>) {
-        var postAttempts = 0
-            private set
-        val remoteCheckRunIds = mutableListOf<Long>()
+    @Test
+    fun `uncertain standalone create keeps its durable dedup key after restart`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val identity = identity()
+        val registry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val deduplicator = StandaloneCheckRunDeduplicator(registry)
+        assertTrue(deduplicator.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft"))
+        val row = registry.snapshot().single()
+        assertTrue(registry.save(row.copy(createPhase = CheckRunCreatePhase.UNCERTAIN, publicationIntent = null)))
+        assertTrue(registry.flush())
 
-        fun postSkippedRun(): CheckRunCreateResult {
-            postAttempts++
-            val response = responses[postAttempts - 1]
-            when (response) {
-                is CheckRunCreateResult.Created -> remoteCheckRunIds += response.checkRunId
-                CheckRunCreateResult.Uncertain -> remoteCheckRunIds += 1000L + postAttempts
-                is CheckRunCreateResult.Rejected -> Unit
-            }
-            return response
-        }
+        val restarted = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        assertFalse(
+            StandaloneCheckRunDeduplicator(restarted).enqueueOnce(
+                identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft",
+            ),
+        )
+        assertEquals(CheckRunCreatePhase.UNCERTAIN, restarted.snapshot().single().createPhase)
+        assertNull(restarted.snapshot().single().publicationIntent)
     }
+
+    @Test
+    fun `explicit standalone rejection releases the key for a later webhook`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val identity = identity()
+        val registry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val deduplicator = StandaloneCheckRunDeduplicator(registry)
+        assertTrue(deduplicator.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft"))
+        val row = registry.snapshot().single()
+        assertTrue(registry.save(row.copy(createPhase = CheckRunCreatePhase.REJECTED, publicationIntent = null)))
+        assertTrue(registry.flush())
+
+        assertTrue(deduplicator.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft"))
+        assertEquals(CheckRunCreatePhase.RESERVED, registry.snapshot().single().createPhase)
+        assertEquals(CheckRunPublicationAction.PUBLISH, registry.snapshot().single().publicationIntent?.action)
+    }
+
+    @Test
+    fun `retryable standalone rejection keeps its request and dedup key for worker retry`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val identity = identity()
+        val registry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        val deduplicator = StandaloneCheckRunDeduplicator(registry)
+        assertTrue(deduplicator.enqueueOnce(identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft"))
+        val row = registry.snapshot().single()
+        assertTrue(registry.save(row.copy(createPhase = CheckRunCreatePhase.RETRYABLE, publicationIntent = row.publicationIntent!!.copy(attempts = 1))))
+        assertTrue(registry.flush())
+
+        val restarted = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        assertFalse(
+            StandaloneCheckRunDeduplicator(restarted).enqueueOnce(
+                identity, CheckRunPublicationKind.STANDALONE_SKIP, request(CheckRunConclusion.SKIPPED), "webhook/skipped/draft",
+            ),
+        )
+        assertEquals(CheckRunCreatePhase.RETRYABLE, restarted.snapshot().single().createPhase)
+        assertEquals(CheckRunPublicationAction.PUBLISH, restarted.snapshot().single().publicationIntent?.action)
+    }
+
+    private fun identity() = CheckRunIdentity(
+        promotionId = 99L,
+        buildTypeExternalId = "build-type-7",
+        repoSlug = "owner/repo",
+        checkName = "Build Type",
+        headSha = "sha123",
+    )
+
+    private fun request(conclusion: CheckRunConclusion) = CheckRunRequest(
+        name = "Build Type",
+        headSha = "sha123",
+        status = CheckRunStatus.COMPLETED,
+        conclusion = conclusion,
+        outputTitle = "Build result",
+        outputSummary = "Standalone webhook result",
+    )
 }

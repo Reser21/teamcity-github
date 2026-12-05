@@ -142,11 +142,26 @@ class BuildStatusCheckRunPublisher(
         File(File(serverPaths.pluginDataDirectory, PLUGIN_DATA_DIR), OpenCheckRunRegistry.FILE_NAME),
     ).also { it.load() }
     private val lifecycle = CheckRunLifecycleCoordinator(openRows, gitHubClient)
+    private val standaloneDeduplicator = StandaloneCheckRunDeduplicator(openRows)
+    private val standalonePublicationProcessor = StandaloneCheckRunPublicationProcessor(openRows, gitHubClient, metrics)
 
     private val scheduled = mutableListOf<ScheduledFuture<*>>()
 
+    // Promotions whose "Queued" post was withheld because the row already
+    // shows a finished build of the same commit (`keepsFinishedRow`). Their
+    // queue exit must not replace that row either. Entries leave on start or
+    // on removal from the queue, both of which always fire.
+    private val queuedRowWithheld: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    private val publicationDispatcher = CheckRunPublicationDispatcher(
+        registry = openRows,
+        metrics = metrics,
+        process = ::processPublication,
+    )
+
     init {
         buildServer.addListener(this)
+        publicationDispatcher.wake()
         val executor = executorServices.normalExecutorService
         scheduled += executor.scheduleWithFixedDelay(
             { runCatching { openRows.flush() } }, FLUSH_PERIOD_S, FLUSH_PERIOD_S, TimeUnit.SECONDS,
@@ -165,14 +180,37 @@ class BuildStatusCheckRunPublisher(
 
     override fun serverShutdown() {
         scheduled.forEach { it.cancel(false) }
+        publicationDispatcher.close()
         openRows.flush()
     }
 
-    // Promotions whose "Queued" post was withheld because the row already
-    // shows a finished build of the same commit (`keepsFinishedRow`). Their
-    // queue exit must not replace that row either. Entries leave on start or
-    // on removal from the queue, both of which always fire.
-    private val queuedRowWithheld: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    /** Persist webhook-only publication with its durable standalone dedup key. */
+    fun enqueueStandaloneCheckRun(
+        buildType: SBuildType,
+        config: BridgeFeatureConfig,
+        request: CheckRunRequest,
+        kind: CheckRunPublicationKind,
+        label: String,
+    ): Boolean {
+        if (kind == CheckRunPublicationKind.PROMOTION || !config.publishChecks || config.repo.slug.isBlank() ||
+            request.headSha.isBlank() || request.name != checkRunName(buildType)
+        ) return false
+        if (!serverSettings.isRepoAllowed(config.repo.slug)) return false
+        if (serverSettings.dryRun()) {
+            LOG.info("[dry-run] would enqueue standalone $label Check Run for ${config.repo.slug}@${request.headSha}")
+            return false
+        }
+        val identity = CheckRunIdentity(
+            promotionId = 0L,
+            buildTypeExternalId = buildType.externalId,
+            repoSlug = config.repo.slug,
+            checkName = request.name,
+            headSha = request.headSha,
+        )
+        val queued = standaloneDeduplicator.enqueueOnce(identity, kind, request, label)
+        if (queued) publicationDispatcher.wake()
+        return queued
+    }
 
     override fun buildTypeAddedToQueue(queuedBuild: SQueuedBuild) {
         if (isPersonal(queuedBuild.buildPromotion)) return
@@ -289,27 +327,22 @@ class BuildStatusCheckRunPublisher(
             checkName = checkRunName(buildType),
             headSha = headSha,
         )
-        val access = tokenResolver.resolveAccessToken(buildType.project, config.connectionId, config.repo)
-        val published = lifecycle.removeWithPolicyOutcome(
+        val removed = lifecycle.removeWithPolicyOutcomeDurable(
             identity = identity,
             outcome = outcome,
-            accessToken = access?.token,
             repo = config.repo,
-            apiBase = access?.apiBase ?: GitHubClient.DEFAULT_API_BASE,
             label = "queue-removed/$label",
             removeFromQueue = removeFromQueue,
             removalVerified = removalVerified,
         )
-        if (!published) {
+        if (!removed) {
             LOG.warn(
                 "Could not commit the $label Check Run outcome for promotion $promotionId; " +
                     "queue ownership or outcome changed, so no policy result was treated as authoritative",
             )
             return false
         }
-        if (access == null) {
-            LOG.warn("Removed promotion $promotionId with its $label outcome saved; Check Run publication will resume when repository access is restored")
-        }
+        publicationDispatcher.wake()
         return true
     }
 
@@ -706,9 +739,9 @@ class BuildStatusCheckRunPublisher(
     // update targets the stored numeric run id. An old entry is concluded from
     // its own promotion identity rather than associated with a different run.
     private fun reconcileOpenRows() {
-        val entries = openRows.openEntries()
+        val entries = openRows.promotionOpenEntries()
         if (entries.isEmpty()) return
-        var concluded = 0
+        var queuedConclusions = 0
         entries.forEach { entry ->
             var currentEntry = entry
             val lookup = lookupBuildPromotion {
@@ -743,32 +776,15 @@ class BuildStatusCheckRunPublisher(
                         if (associated.isFinished) publishCompleted(associated, associated.canceledInfo != null, restored)
                         else publishInProgress(associated)
                     },
-                    commitOutcome = { pending, currentPromotion ->
+                    commitOutcome = { pending, _ ->
                         val repo = repoFromSlug(pending.repoSlug)
-                        val buildType = currentPromotion?.buildType
-                            ?: projectManager.findBuildTypeByExternalId(pending.buildTypeExternalId)
-                        val ctx = buildType?.let { bt ->
-                            BridgeFeatureReader.read(bt)?.let { config -> contextFor(bt, config, pending.headSha) }
-                        }
                         if (repo == null) {
                             LOG.warn("Cannot recover policy outcome for promotion ${entry.promotionId}: its stored repository is incomplete")
-                        } else if (!serverSettings.dryRun()) {
-                            val access = ctx?.takeIf {
-                                targetMatchesContext(pending, it) && serverSettings.isRepoAllowed(repo.slug)
-                            }
-                            val published = lifecycle.commitPolicyOutcome(
-                                policyIdentity!!,
-                                access?.accessToken,
-                                repo,
-                                access?.apiBase ?: GitHubClient.DEFAULT_API_BASE,
-                                "policy-outcome/reconciliation",
+                        } else if (lifecycle.commitPolicyOutcomeDurable(
+                                policyIdentity!!, repo, "policy-outcome/reconciliation",
                             )
-                            if (published) {
-                                concluded++
-                                metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_POSTED)
-                            } else if (access != null) {
-                                metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
-                            }
+                        ) {
+                            publicationDispatcher.wake()
                         }
                     },
                 )) {
@@ -797,21 +813,19 @@ class BuildStatusCheckRunPublisher(
                 val ctx = config?.takeIf { serverSettings.isRepoAllowed(it.repo.slug) }
                     ?.let { contextFor(buildType, it, currentEntry.headSha) }
                 if (ctx != null) {
-                      val queuedBuild = promotion?.queuedBuild
-                      if (shouldResumeQueuedReservation(currentEntry, action, queuedBuild != null, associated != null)) {
-                          // RESERVED means no POST was started; RETRYABLE means GitHub
-                          // explicitly rejected it (for example, a rate limit). Publish
-                          // rechecks external_id before creating, so restart recovery can
-                          // safely restore a queued row without replaying an uncertain POST.
-                          post(
-                              ctx,
-                              currentEntry.promotionId,
-                              queuedRequest(ctx, queuedBuild!!, estimateOf(queuedBuild)),
-                              "reconciled/queued",
-                          )
-                      } else {
-                          lifecycle.recover(identityFor(currentEntry.promotionId, ctx), ctx.accessToken, ctx.repo, ctx.apiBase)
-                      }
+                    val queuedBuild = promotion?.queuedBuild
+                    if (shouldResumeQueuedReservation(currentEntry, action, queuedBuild != null, associated != null)) {
+                        // Resume only from the current queue snapshot. The worker
+                        // rechecks the full identity and resolves credentials later.
+                        post(
+                            ctx,
+                            currentEntry.promotionId,
+                            queuedRequest(ctx, queuedBuild!!, estimateOf(queuedBuild)),
+                            "reconciled/queued",
+                        )
+                    } else if (lifecycle.enqueueRecovery(identityFor(currentEntry.promotionId, ctx))) {
+                        publicationDispatcher.wake()
+                    }
                 }
             }
             val done = when (action) {
@@ -835,9 +849,9 @@ class BuildStatusCheckRunPublisher(
                 }
                 ReconcileAction.PUBLISH_LATEST_ON_COMMIT -> buildType != null && concludeWithoutBuild(buildType, currentEntry)
             }
-            if (done) concluded++
+            if (done) queuedConclusions++
         }
-        if (concluded > 0) LOG.info("Concluded $concluded Check Run(s) left open on GitHub")
+        if (queuedConclusions > 0) LOG.info("Queued $queuedConclusions durable Check Run conclusion(s) for publication")
         openRows.flush()
     }
 
@@ -881,16 +895,111 @@ class BuildStatusCheckRunPublisher(
             LOG.info("[dry-run] would publish $label Check Run for ${ctx.repo.slug}@${ctx.headSha}")
             return false
         }
-        val ok = lifecycle.publish(identityFor(promotionId, ctx), ctx.accessToken, ctx.repo, request, ctx.apiBase, label)
+        val ok = lifecycle.enqueuePublication(identityFor(promotionId, ctx), ctx.repo, request, label)
         if (!ok) {
             metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
-            LOG.warn("Check Run publication ($label) failed for ${ctx.repo.slug}@${ctx.headSha}")
+            LOG.warn("Could not durably queue Check Run publication ($label) for ${ctx.repo.slug}@${ctx.headSha}")
         } else {
-            metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_POSTED)
-            LOG.info("Published $label Check Run for ${ctx.repo.slug}@${ctx.headSha}")
+            publicationDispatcher.wake()
+            LOG.info("Queued durable $label Check Run publication for ${ctx.repo.slug}@${ctx.headSha}")
         }
         return ok
     }
+
+    private fun processPublication(entry: OpenCheckRunRegistry.Entry): CheckRunPublicationAttempt {
+        val current = openRows.entry(entry.promotionId) ?: return CheckRunPublicationAttempt.BLOCKED
+        val initialIntent = current.publicationIntent ?: return CheckRunPublicationAttempt.ACKNOWLEDGED
+        val identity = storedIdentity(current) ?: return CheckRunPublicationAttempt.BLOCKED
+        if (current.publicationKind == CheckRunPublicationKind.PROMOTION) {
+            when (val lookup = lookupBuildPromotion { buildPromotionManager.findPromotionById(identity.promotionId) }) {
+                is BuildPromotionLookup.Found -> {
+                    val promotion = lookup.promotion
+                    if (promotion.isPersonal) {
+                        lifecycle.discardPublication(identity)
+                        LOG.warn("Discarded Check Run publication for personal promotion ${identity.promotionId}")
+                        return CheckRunPublicationAttempt.BLOCKED
+                    }
+                    if (promotion.buildType?.externalId != identity.buildTypeExternalId) {
+                        LOG.warn("Held Check Run publication for promotion ${identity.promotionId}: its BuildType identity changed")
+                        return CheckRunPublicationAttempt.BLOCKED
+                    }
+                    val observedSha = promotion.revisions.firstOrNull()?.revision?.takeIf { it.isNotBlank() }
+                    if (observedSha != null && observedSha != identity.headSha) {
+                        LOG.warn("Held Check Run publication for promotion ${identity.promotionId}: its revision no longer matches the stored identity")
+                        return CheckRunPublicationAttempt.BLOCKED
+                    }
+                }
+                BuildPromotionLookup.Missing -> Unit // the saved identity remains authoritative after queue removal
+                is BuildPromotionLookup.Unavailable -> {
+                    LOG.debug(
+                        "Could not re-read promotion ${identity.promotionId} before Check Run publication: ${lookup.error.message}",
+                    )
+                    return CheckRunPublicationAttempt.BLOCKED
+                }
+            }
+        }
+
+        val buildType = projectManager.findBuildTypeByExternalId(identity.buildTypeExternalId)
+            ?: return CheckRunPublicationAttempt.BLOCKED
+        val config = BridgeFeatureReader.read(buildType) ?: return CheckRunPublicationAttempt.BLOCKED
+        if (!publicationEligible(current.publicationKind, identity, buildType, config)) {
+            if (serverSettings.dryRun()) LOG.info("[dry-run] holding durable Check Run publication ${initialIntent.label} for ${identity.repoSlug}@${identity.headSha}")
+            return CheckRunPublicationAttempt.BLOCKED
+        }
+
+        val access = try {
+            tokenResolver.resolveAccessToken(buildType.project, config.connectionId, config.repo)
+        } catch (e: Exception) {
+            LOG.warn("Could not resolve GitHub credentials in the Check Run worker for ${identity.repoSlug}: ${e.message}", e)
+            null
+        } ?: return CheckRunPublicationAttempt.RETRYABLE_FAILURE
+
+        // Settings and identity may change while a token is being minted. Read
+        // them again immediately before the first GitHub Check Run operation.
+        val latest = openRows.entry(identity.promotionId) ?: return CheckRunPublicationAttempt.BLOCKED
+        if (!identity.matches(latest) || latest.publicationKind != current.publicationKind || latest.publicationIntent == null) {
+            return CheckRunPublicationAttempt.BLOCKED
+        }
+        val latestConfig = BridgeFeatureReader.read(buildType) ?: return CheckRunPublicationAttempt.BLOCKED
+        if (latestConfig.connectionId != config.connectionId ||
+            !publicationEligible(latest.publicationKind, identity, buildType, latestConfig)
+        ) return CheckRunPublicationAttempt.BLOCKED
+
+        if (latest.publicationKind != CheckRunPublicationKind.PROMOTION) {
+            return standalonePublicationProcessor.process(latest, identity, latestConfig.repo, access.token, access.apiBase)
+        }
+
+        val result = lifecycle.processPublication(identity, access.token, latestConfig.repo, access.apiBase)
+        when (result) {
+            CheckRunPublicationAttempt.ACKNOWLEDGED -> {
+                if (initialIntent.action == CheckRunPublicationAction.PUBLISH) {
+                    metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_POSTED)
+                    LOG.info("Published ${initialIntent.label} Check Run for ${identity.repoSlug}@${identity.headSha}")
+                }
+            }
+            CheckRunPublicationAttempt.RETRYABLE_FAILURE -> {
+                metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
+            }
+            CheckRunPublicationAttempt.BLOCKED -> Unit
+        }
+        return result
+    }
+
+    private fun publicationEligible(
+        kind: CheckRunPublicationKind,
+        identity: CheckRunIdentity,
+        buildType: SBuildType,
+        config: BridgeFeatureConfig,
+    ): Boolean = checkRunPublicationEligible(
+        kind = kind,
+        identity = identity,
+        repoSlug = config.repo.slug,
+        checkName = checkRunName(buildType),
+        publishChecks = config.publishChecks,
+        standaloneSkipEnabled = config.prTriggerEnabled,
+        repoAllowed = serverSettings.isRepoAllowed(config.repo.slug),
+        dryRun = serverSettings.dryRun(),
+    )
 
     private fun identityFor(promotionId: Long, ctx: PrBuildContext) = CheckRunIdentity(
         promotionId = promotionId,
@@ -968,15 +1077,11 @@ class BuildStatusCheckRunPublisher(
     }
 
     private fun contextFor(buildType: SBuildType, config: BridgeFeatureConfig, headSha: String): PrBuildContext? {
-        // TokenResolver already logs the cause (rate-limited).
-        val access = tokenResolver.resolveAccessToken(buildType.project, config.connectionId, config.repo) ?: return null
         return PrBuildContext(
             repo = config.repo,
             buildType = buildType,
             config = config,
             headSha = headSha,
-            accessToken = access.token,
-            apiBase = access.apiBase,
         )
     }
 
@@ -985,8 +1090,6 @@ class BuildStatusCheckRunPublisher(
         val buildType: SBuildType,
         val config: BridgeFeatureConfig,
         val headSha: String,
-        val accessToken: String,
-        val apiBase: String,
     )
 
     private data class TestOutcome(val counts: TestCounts, val failed: List<FailedTestRun>)

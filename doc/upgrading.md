@@ -12,10 +12,11 @@ version and it.
 ## The short version, every time
 
 1. Take a copy of `<TC_DATA_DIR>/config/teamcity-github-bridge.properties`.
-   It is the only setting state the plugin owns, and the only thing a
-   rollback needs. (The caches under
-   `<TC_DATA_DIR>/system/pluginData/teamcity-github-bridge/` need no backup —
-   see [To 1.11.0](#5-new-files-under-plugindata).)
+   For rollback from the durable Check Run publisher, also preserve
+   `<TC_DATA_DIR>/system/pluginData/teamcity-github-bridge/open-check-runs.tsv`.
+   It contains pending publication requests and recovery state; an older
+   release cannot read the newer intent-row format. `applied-labels.tsv` is
+   still a cache and does not need a rollback copy.
 2. Drop the new zip in, restart (or hot-upload).
 3. On `Administration -> Server Administration -> GitHub Bridge`: check the
    version, run **Verify App configuration** (tab **GitHub App**), then
@@ -25,6 +26,23 @@ version and it.
 Settings are read by key, so a key an older or newer version does not know is
 **ignored, not rejected** — the file survives an upgrade and a rollback
 unchanged.
+
+## Durable Check Run publication
+
+There is no new GitHub permission or setting. Lifecycle and webhook-only
+Check Run requests are forced to the plugin data ledger before a bounded
+worker resolves credentials or calls GitHub. Pending requests resume after a
+server restart; dry-run, allowlist, and identity checks run again before each
+remote attempt. The ledger contains request content but never credentials, so
+keep it with the server's data directory and include it in backups when a
+rollback may be needed.
+
+The anonymous `/metrics` endpoint now also exports publication backlog,
+enqueue latency, attempt time, failure, and retry metrics. Webhook-only skip
+and reused-success rows have no promotion `external_id`: a confirmed or
+uncertain create keeps their durable deduplication key, and an ambiguous create
+is not posted again. A retryable explicit rejection remains queued for bounded
+backoff retry; a permanent rejection releases the key for a later webhook.
 
 ## To 1.11.0
 

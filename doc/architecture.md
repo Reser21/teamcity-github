@@ -43,6 +43,8 @@ flowchart TB
         PPT[PrPromotionTagger<br/>queue tag]:::logic
         DCR[DraftCheckRunReporter<br/>webhook-only skipped Check Run]:::logic
         BSCRP[BuildStatusCheckRunPublisher<br/>promotion lifecycle + policy outcomes]:::logic
+        CPD[CheckRunPublicationDispatcher<br/>bounded durable workers]:::logic
+        OCR[OpenCheckRunRegistry<br/>durable publication intents]:::cache
 
         PWC[PluginWebhookController]:::io
         WIC[WebhookInfoController]:::io
@@ -60,12 +62,13 @@ flowchart TB
     TR --> DAF
     TR --> PBE
     TR --> PPT
-    TR --> DCR
-    TR --> BSCRP
+    DCR --> BSCRP
+    BSCRP --> OCR
+    BSCRP --> CPD
+    CPD --> TR
+    CPD --> GC
 
     GC --> PIC
-    GC --> DCR
-    GC --> BSCRP
     PIC --> DAF
     PIC --> PBE
     PIC --> PPT
@@ -164,12 +167,15 @@ io.github.dlachouette.teamcity.github
 │   └── PassedBuildLookup            "did this commit already pass here?", shared by cleaner + publisher
 ├── report/
 │   ├── BuildStatusCheckRunPublisher Check Run lifecycle (queued/started/interrupted/finished/removed),
-│   │                                artifact links, annotations, open-row reconciliation
-│   ├── OpenCheckRunRegistry         pluginData file: rows left queued / in_progress
+│   │                                durable enqueue, policy outcomes, open-row reconciliation
+│   ├── CheckRunPublicationDispatcher bounded HTTP workers; restart scan and retry scheduling
+│   ├── CheckRunPublicationPolicy    execution-time repo, identity, and dry-run gate
+│   ├── OpenCheckRunRegistry         pluginData ledger: identity, request, and publication intent
 │   ├── QueueEstimate                the queued row's "26th in queue, ~4m to start" summary
 │   ├── CheckNameCollisionDetector   two configurations posting one name to one repository
 │   ├── RequiredCheckAudit           required check names nothing posts
 │   ├── DraftCheckRunReporter        skip and reused-success rows (SkipReason)
+│   ├── StandaloneCheckRunDeduplicator durable webhook-only key without external_id recovery
 │   ├── BuildProblemAnnotations      compiler diagnostics → output.annotations, max 50
 │   ├── FailureClassifier            problem types → code / infrastructure / dependency failure
 │   ├── BuildTimeline                where the build's wall-clock went (run, wait, causes)
@@ -393,11 +399,37 @@ sequenceDiagram
 - `PluginWebhookController.doHandle` is invoked on Jetty's
   request-handling thread. Verification and enqueuing complete in
   the same call.
-- `BuildStatusCheckRunPublisher` schedules on TeamCity's
-  `normalExecutorService`: the deferred `queued` post (revision not resolved
-  yet), the one-time queue-estimate refresh, the 30 s flush of
-  `OpenCheckRunRegistry` and the 10 min open-row reconciliation (first run
-  ~3 min after the bean is created, so agents can reconnect after a restart).
+- Lifecycle callbacks persist an immutable Check Run request in
+  `OpenCheckRunRegistry` and return. The durable append is forced to disk
+  before any remote operation is eligible. A dedicated dispatcher scans the
+  ledger every 100 ms and feeds a fixed pool of four workers with a bounded
+  64-entry queue; it never runs network work on a callback when that queue is
+  full. Requests and identities stay in the registry, so saturation and a
+  restart do not drop a terminal result.
+- Workers re-read the promotion and feature identity, re-check the repository
+  allowlist and dry-run switch, then resolve credentials and call GitHub. No
+  credential is written to the registry. Retries use bounded backoff; an
+  uncertain promotion POST only performs exact `external_id` lookup and never
+  authorizes another POST. The dispatcher reports backlog, enqueue latency,
+  attempt time, failures, and retry counts through the Prometheus metrics
+  endpoint.
+- Queue removal keeps its prepare / remove / verify / commit transaction local
+  and synchronous under the promotion lock. The committed policy result becomes
+  a durable publication intent before the lock is released; the worker does
+  the later HTTP work outside that lock. This preserves the queue cleaner's
+  associated-build authority when a finish callback races removal.
+- `DraftCheckRunReporter` shares the same worker path for webhook-only skipped
+  and reused-success rows. Those requests have no promotion `external_id`:
+  their durable dedup key is one per BuildType and SHA. A confirmed or uncertain
+  create keeps the key (uncertain rows cannot be recovered remotely). Retryable
+  explicit rejections use the shared backoff worker; a permanent rejection
+  releases the key for a later webhook. These standalone rows are not treated
+  as promotion lifecycle rows by reconciliation.
+- `BuildStatusCheckRunPublisher` also schedules the deferred `queued` retry
+  (revision not resolved yet), the one-time queue-estimate refresh, the 30 s
+  registry flush and the 10 min open-row reconciliation (first run ~3 min after
+  the bean is created, so agents can reconnect after a restart). The dispatcher
+  starts immediately and recovers pending intents before that reconciliation.
 - `PrInfoCache` uses `ConcurrentHashMap` for thread safety. The
   cache currently has no eviction policy beyond TTL on read; on a
   busy server with many PRs it stays bounded by the number of
