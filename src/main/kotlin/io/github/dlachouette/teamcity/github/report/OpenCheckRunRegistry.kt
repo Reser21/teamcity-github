@@ -317,10 +317,15 @@ class OpenCheckRunRegistry(
 
     private fun pruneTerminalEntries() {
         val terminal = terminalEntryIds.mapNotNull(entries::get)
+        // A standalone POST has no external_id for safe lookup after a lost
+        // response. Keep its uncertain row as a durable deduplication
+        // tombstone; count and age pruning could otherwise permit a duplicate
+        // Check Run after webhook redelivery.
+        val prunableTerminal = terminal.filterNot(::isUncertainStandaloneCreate)
         val cutoff = now() - terminalRetentionMs
-        val expired = terminal.filter { it.openedAt < cutoff }
+        val expired = prunableTerminal.filter { it.openedAt < cutoff }
         val expiredIds = expired.mapTo(hashSetOf()) { it.promotionId }
-        val retained = terminal.filterNot { it.promotionId in expiredIds }.sortedBy { it.openedAt }
+        val retained = prunableTerminal.filterNot { it.promotionId in expiredIds }.sortedBy { it.openedAt }
         val excessCount = (retained.size - maxTerminalEntries.coerceAtLeast(0)).coerceAtLeast(0)
         val removeIds = expiredIds + retained.take(excessCount).map { it.promotionId }
         removeIds.forEach { promotionId ->
@@ -335,6 +340,9 @@ class OpenCheckRunRegistry(
             (entry.publicationKind != CheckRunPublicationKind.PROMOTION &&
                 (entry.createPhase == CheckRunCreatePhase.UNCERTAIN || entry.createPhase == CheckRunCreatePhase.REJECTED))
         )
+
+    private fun isUncertainStandaloneCreate(entry: Entry): Boolean =
+        entry.publicationKind != CheckRunPublicationKind.PROMOTION && entry.createPhase == CheckRunCreatePhase.UNCERTAIN
 
     private fun encode(entry: Entry): String = buildList {
         add("v5")

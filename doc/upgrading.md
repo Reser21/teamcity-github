@@ -39,10 +39,15 @@ rollback may be needed.
 
 The anonymous `/metrics` endpoint now also exports publication backlog,
 enqueue latency, attempt time, failure, and retry metrics. Webhook-only skip
-and reused-success rows have no promotion `external_id`: a confirmed or
-uncertain create keeps their durable deduplication key, and an ambiguous create
-is not posted again. A retryable explicit rejection remains queued for bounded
-backoff retry; a permanent rejection releases the key for a later webhook.
+and reused-success rows have no promotion `external_id` and share one
+deduplication key. A confirmed create follows the ordinary terminal-row
+retention policy. An uncertain create keeps a durable tombstone indefinitely:
+it is excluded from terminal count and age pruning because no safe remote
+lookup is available, so webhook redelivery cannot issue another POST after
+restart. Each uncertain identity therefore remains as one small ledger row;
+ledger size can grow with the number of ambiguous standalone creates. A
+retryable explicit rejection remains queued for bounded backoff retry; a
+permanent rejection releases the key for a later webhook.
 
 ## To 1.11.0
 

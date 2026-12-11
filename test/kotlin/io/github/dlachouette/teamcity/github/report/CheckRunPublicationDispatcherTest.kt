@@ -445,7 +445,13 @@ class CheckRunPublicationDispatcherTest {
     fun `standalone ambiguous POST keeps its dedup key across restart without a duplicate run`(@TempDir tmp: Path) {
         LocalCheckRunHttpServer(ambiguousFirstPost = true).use { server ->
             val file = tmp.resolve("runs.tsv").toFile()
-            val registry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+            val clock = AtomicLong(1_000L)
+            val registry = OpenCheckRunRegistry(
+                file,
+                now = clock::get,
+                terminalRetentionMs = 100L,
+                maxTerminalEntries = 1,
+            ).also { assertTrue(it.load()) }
             val identity = identity(801)
             val kind = CheckRunPublicationKind.STANDALONE_SKIP
             val request = request(identity, CheckRunStatus.COMPLETED).copy(conclusion = CheckRunConclusion.SKIPPED)
@@ -479,18 +485,56 @@ class CheckRunPublicationDispatcherTest {
                         request(identity, CheckRunStatus.COMPLETED), "webhook/reused-success",
                     ),
                 )
+                assertFalse(deduplicator.enqueueOnce(identity, kind, request, "webhook/skipped/redelivery"))
             } finally {
                 dispatcher.close()
             }
 
-            val restarted = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+            val key = deduplicator.syntheticPromotionId(identity, kind)
+            fun saveOrdinaryTerminal(promotionId: Long, openedAt: Long) {
+                assertTrue(registry.save(
+                    OpenCheckRunRegistry.Entry(
+                        promotionId = promotionId,
+                        buildTypeExternalId = "Ordinary_$promotionId",
+                        repoSlug = repo.slug,
+                        checkName = "Ordinary $promotionId",
+                        headSha = "ordinary-$promotionId",
+                        externalId = "ordinary-$promotionId",
+                        checkRunId = promotionId,
+                        desiredStatus = CheckRunStatus.COMPLETED,
+                        confirmedStatus = CheckRunStatus.COMPLETED,
+                        openedAt = openedAt,
+                        createPhase = CheckRunCreatePhase.COMPLETED,
+                    ),
+                ))
+                assertTrue(registry.flush())
+            }
+            clock.set(1_050L)
+            saveOrdinaryTerminal(9_801L, clock.get())
+            clock.set(1_060L)
+            saveOrdinaryTerminal(9_802L, clock.get())
+            assertNotNull(registry.entry(key), "ordinary terminal-row pressure must preserve the uncertain dedup tombstone")
+            assertEquals(2, registry.snapshot().size, "one capped ordinary terminal plus the protected tombstone remain")
+
+            // Simulate enough elapsed time for ordinary terminal entries to expire on startup.
+            clock.set(5_000L)
+            val restarted = OpenCheckRunRegistry(
+                file,
+                now = clock::get,
+                terminalRetentionMs = 100L,
+                maxTerminalEntries = 1,
+            ).also { assertTrue(it.load()) }
+            assertEquals(listOf(key), restarted.snapshot().map { it.promotionId })
+            val restartedDeduplicator = StandaloneCheckRunDeduplicator(restarted)
+            assertFalse(restartedDeduplicator.enqueueOnce(identity, kind, request, "webhook/skipped/restart-redelivery"))
             assertFalse(
-                StandaloneCheckRunDeduplicator(restarted).enqueueOnce(
+                restartedDeduplicator.enqueueOnce(
                     identity, CheckRunPublicationKind.STANDALONE_REUSE,
                     request(identity, CheckRunStatus.COMPLETED), "webhook/reused-success",
                 ),
             )
             assertEquals(1, server.postCount.get())
+            assertEquals(1, server.remoteRunCount())
         }
     }
 
