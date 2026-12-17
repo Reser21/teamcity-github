@@ -9,9 +9,14 @@ import java.util.concurrent.atomic.AtomicLong
 class BridgeMetrics {
 
     private val counters = ConcurrentHashMap<String, AtomicLong>()
+    private val gauges = ConcurrentHashMap<String, AtomicLong>()
 
     fun inc(name: String, delta: Long = 1L) {
         counters.computeIfAbsent(name) { AtomicLong(0) }.addAndGet(delta)
+    }
+
+    fun setGauge(name: String, value: Long) {
+        gauges.computeIfAbsent(name) { AtomicLong(0) }.set(value)
     }
 
     fun snapshot(): Map<String, Long> = counters.mapValues { it.value.get() }
@@ -22,6 +27,11 @@ class BridgeMetrics {
         snapshot().toSortedMap().forEach { (name, value) ->
             val metric = "bridge_${name}_total"
             append("# TYPE ").append(metric).append(" counter\n")
+            append(metric).append(' ').append(value).append('\n')
+        }
+        gauges.mapValues { it.value.get() }.toSortedMap().forEach { (name, value) ->
+            val metric = "bridge_$name"
+            append("# TYPE ").append(metric).append(" gauge\n")
             append(metric).append(' ').append(value).append('\n')
         }
     }
@@ -40,6 +50,13 @@ class BridgeMetrics {
         // Check Run publication.
         const val CHECK_RUNS_POSTED = "check_runs_posted"
         const val CHECK_RUNS_FAILED = "check_runs_failed"
+        const val CHECK_RUN_PUBLICATION_BACKLOG = "check_run_publication_backlog"
+        const val CHECK_RUN_PUBLICATION_FAILURES = "check_run_publication_failures"
+        const val CHECK_RUN_PUBLICATION_RETRIES = "check_run_publication_retries"
+        const val CHECK_RUN_PUBLICATION_LATENCY_MS_SUM = "check_run_publication_latency_ms_sum"
+        const val CHECK_RUN_PUBLICATION_LATENCY_MS_COUNT = "check_run_publication_latency_ms_count"
+        const val CHECK_RUN_PUBLICATION_ATTEMPT_MS_SUM = "check_run_publication_attempt_ms_sum"
+        const val CHECK_RUN_PUBLICATION_ATTEMPT_MS_COUNT = "check_run_publication_attempt_ms_count"
 
         // Enqueue / cancellation activity. `builds_cancelled` counts *queued*
         // builds removed; `builds_stopped` counts *running* builds stopped

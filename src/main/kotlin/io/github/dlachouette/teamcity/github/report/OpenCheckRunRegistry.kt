@@ -1,7 +1,10 @@
 package io.github.dlachouette.teamcity.github.report
 
 import com.intellij.openapi.diagnostic.Logger
+import io.github.dlachouette.teamcity.github.api.CheckRunAnnotation
+import io.github.dlachouette.teamcity.github.api.CheckRunAnnotationLevel
 import io.github.dlachouette.teamcity.github.api.CheckRunConclusion
+import io.github.dlachouette.teamcity.github.api.CheckRunRequest
 import io.github.dlachouette.teamcity.github.api.CheckRunStatus
 import java.io.File
 import java.io.RandomAccessFile
@@ -56,6 +59,8 @@ class OpenCheckRunRegistry(
         val createPhase: CheckRunCreatePhase = CheckRunCreatePhase.LEGACY,
         val pendingUpdate: Boolean = false,
         val policyOutcome: CheckRunPolicyOutcome? = null,
+        val publicationKind: CheckRunPublicationKind = CheckRunPublicationKind.PROMOTION,
+        val publicationIntent: DurableCheckRunPublicationIntent? = null,
     )
 
     private val entries = HashMap<Long, Entry>()
@@ -83,13 +88,63 @@ class OpenCheckRunRegistry(
 
     fun snapshot(): List<Entry> = synchronized(this) { entries.values.sortedBy { it.openedAt } }
 
-    fun openEntries(): List<Entry> = snapshot().filter {
-        it.createPhase != CheckRunCreatePhase.COMPLETED && it.createPhase != CheckRunCreatePhase.ABANDONED
+    fun openEntries(): List<Entry> = snapshot().filterNot(::isTerminal)
+
+    fun promotionOpenEntries(): List<Entry> = openEntries().filter {
+        it.publicationKind == CheckRunPublicationKind.PROMOTION && it.createPhase != CheckRunCreatePhase.REJECTED
+    }
+
+    @Synchronized
+    fun pendingPublicationEntries(
+        nowMillis: Long,
+        excludedPromotionIds: Set<Long>,
+        limit: Int,
+    ): List<Entry> {
+        if (limit <= 0) return emptyList()
+        val order = compareBy<Entry> { it.publicationIntent?.queuedAtMillis ?: Long.MAX_VALUE }
+            .thenBy { it.promotionId }
+        val selected = java.util.PriorityQueue<Entry>(limit, order.reversed())
+        entries.values.forEach { entry ->
+            val intent = entry.publicationIntent ?: return@forEach
+            if (intent.nextAttemptAtMillis > nowMillis || entry.promotionId in excludedPromotionIds) return@forEach
+            if (selected.size < limit) {
+                selected += entry
+            } else if (order.compare(entry, selected.peek()) < 0) {
+                selected.poll()
+                selected += entry
+            }
+        }
+        return selected.toList().sortedWith(order)
+    }
+
+    @Synchronized
+    fun publicationIntentCount(): Int = entries.values.count { it.publicationIntent != null }
+
+    @Synchronized
+    fun updatePublicationIntent(
+        promotionId: Long,
+        generation: Long,
+        update: (DurableCheckRunPublicationIntent) -> DurableCheckRunPublicationIntent,
+    ): Boolean {
+        val current = entries[promotionId] ?: return false
+        val intent = current.publicationIntent ?: return false
+        if (intent.generation != generation) return false
+        if (!save(current.copy(publicationIntent = update(intent)))) return false
+        return flush()
+    }
+
+    @Synchronized
+    fun deleteAndFlush(promotionId: Long): Boolean {
+        if (!available) return false
+        entries.remove(promotionId)
+        terminalEntryIds.remove(promotionId)
+        pendingChanges[promotionId] = null
+        return flush()
     }
 
     fun size(): Int = synchronized(this) { entries.size }
 
-    fun withPromotionLock(promotionId: Long, action: () -> Boolean): Boolean {
+    fun <T> withPromotionLock(promotionId: Long, action: () -> T): T {
         val index = (promotionId xor (promotionId ushr 32)).toInt().and(Int.MAX_VALUE) % promotionLocks.size
         return synchronized(promotionLocks[index]) { action() }
     }
@@ -129,7 +184,11 @@ class OpenCheckRunRegistry(
         try {
             file.readLines(StandardCharsets.UTF_8).forEach { line ->
                 if (line.isBlank()) return@forEach
-                if (line.startsWith("v3\t")) {
+                // v4 is shared: compacted policy snapshots have a promotion id
+                // in column two, while journal records have an operation tag.
+                if (line.startsWith("v3\t") || line.startsWith("v4\tU\t") ||
+                    line.startsWith("v4\tN\t") || line.startsWith("v4\tD\t")
+                ) {
                     journalStarted = true
                     loadedJournalEvents++
                     when (val event = parseEvent(line)) {
@@ -262,10 +321,15 @@ class OpenCheckRunRegistry(
 
     private fun pruneTerminalEntries() {
         val terminal = terminalEntryIds.mapNotNull(entries::get)
+        // A standalone POST has no external_id for safe lookup after a lost
+        // response. Keep its uncertain row as a durable deduplication
+        // tombstone; count and age pruning could otherwise permit a duplicate
+        // Check Run after webhook redelivery.
+        val prunableTerminal = terminal.filterNot(::isUncertainStandaloneCreate)
         val cutoff = now() - terminalRetentionMs
-        val expired = terminal.filter { it.openedAt < cutoff }
+        val expired = prunableTerminal.filter { it.openedAt < cutoff }
         val expiredIds = expired.mapTo(hashSetOf()) { it.promotionId }
-        val retained = terminal.filterNot { it.promotionId in expiredIds }.sortedBy { it.openedAt }
+        val retained = prunableTerminal.filterNot { it.promotionId in expiredIds }.sortedBy { it.openedAt }
         val excessCount = (retained.size - maxTerminalEntries.coerceAtLeast(0)).coerceAtLeast(0)
         val removeIds = expiredIds + retained.take(excessCount).map { it.promotionId }
         removeIds.forEach { promotionId ->
@@ -275,11 +339,17 @@ class OpenCheckRunRegistry(
         }
     }
 
-    private fun isTerminal(entry: Entry): Boolean =
-        entry.createPhase == CheckRunCreatePhase.COMPLETED || entry.createPhase == CheckRunCreatePhase.ABANDONED
+    private fun isTerminal(entry: Entry): Boolean = entry.publicationIntent == null && (
+        entry.createPhase == CheckRunCreatePhase.COMPLETED || entry.createPhase == CheckRunCreatePhase.ABANDONED ||
+            (entry.publicationKind != CheckRunPublicationKind.PROMOTION &&
+                (entry.createPhase == CheckRunCreatePhase.UNCERTAIN || entry.createPhase == CheckRunCreatePhase.REJECTED))
+        )
+
+    private fun isUncertainStandaloneCreate(entry: Entry): Boolean =
+        entry.publicationKind != CheckRunPublicationKind.PROMOTION && entry.createPhase == CheckRunCreatePhase.UNCERTAIN
 
     private fun encode(entry: Entry): String = buildList {
-        add(if (entry.policyOutcome == null) "v2" else "v4")
+        add("v5")
         addAll(listOf(
         entry.promotionId.toString(),
         encodeField(entry.buildTypeExternalId),
@@ -294,14 +364,16 @@ class OpenCheckRunRegistry(
         entry.pendingUpdate.toString(),
         entry.openedAt.toString(),
         ))
-        entry.policyOutcome?.let { add(encodePolicyOutcome(it)) }
+        add(entry.policyOutcome?.let(::encodePolicyOutcome).orEmpty())
+        add(entry.publicationKind.name)
+        add(entry.publicationIntent?.let(::encodePublicationIntent).orEmpty())
     }.joinToString("\t") + "\n"
 
-    private fun encodeEvent(entry: Entry): String = "v3\tU\t" + encode(entry).substringAfter('\t')
+    private fun encodeEvent(entry: Entry): String = "v4\tU\t" + encode(entry).substringAfter('\t')
 
     private fun parseEvent(line: String): RegistryEvent? {
         val fields = line.split('\t')
-        if (fields.size < 3 || fields[0] != "v3") return null
+        if (fields.size < 3 || fields[0] !in setOf("v3", "v4")) return null
         return when (fields[1]) {
             "N" -> {
                 if (fields.size != 3) null
@@ -312,8 +384,12 @@ class OpenCheckRunRegistry(
                 else fields[2].toLongOrNull()?.let(RegistryEvent::Delete)
             }
             "U" -> {
-                if (fields.size != 14 && fields.size != 15) return null
-                val rowVersion = if (fields.size == 15) "v4" else "v2"
+                val rowVersion = when {
+                    fields[0] == "v4" && fields.size == 17 -> "v5"
+                    fields[0] == "v3" && fields.size == 15 -> "v4"
+                    fields[0] == "v3" && fields.size == 14 -> "v2"
+                    else -> return null
+                }
                 val entry = parse((listOf(rowVersion) + fields.drop(2)).joinToString("\t")) ?: return null
                 RegistryEvent.Upsert(entry)
             }
@@ -336,7 +412,8 @@ class OpenCheckRunRegistry(
         }
         val isV2 = fields.size == 13 && fields[0] == "v2"
         val isV4 = fields.size == 14 && fields[0] == "v4"
-        if (!isV2 && !isV4) return null
+        val isV5 = fields.size == 16 && fields[0] == "v5"
+        if (!isV2 && !isV4 && !isV5) return null
 
         val id = fields[1].toLongOrNull() ?: return null
         val buildType = decodeField(fields[2]) ?: return null
@@ -351,10 +428,19 @@ class OpenCheckRunRegistry(
         val phase = runCatching { CheckRunCreatePhase.valueOf(fields[10]) }.getOrNull() ?: return null
         val pendingUpdate = fields[11].toBooleanStrictOrNull() ?: return null
         val openedAt = fields[12].toLongOrNull() ?: return null
-        val policyOutcome = if (isV4 && fields[13].isNotEmpty()) decodePolicyOutcome(fields[13]) ?: return null else null
+        val policyOutcome = if (isV4 || (isV5 && fields[13].isNotEmpty())) {
+            decodePolicyOutcome(fields[13]) ?: return null
+        } else null
+        val publicationKind = if (isV5) {
+            runCatching { CheckRunPublicationKind.valueOf(fields[14]) }.getOrNull() ?: return null
+        } else {
+            CheckRunPublicationKind.PROMOTION
+        }
+        val publicationIntent = if (isV5 && fields[15].isNotEmpty()) decodePublicationIntent(fields[15]) ?: return null else null
         if (buildType.isBlank() || sha.isBlank()) return null
         if (phase != CheckRunCreatePhase.LEGACY && (repo.isBlank() || checkName.isBlank())) return null
         if (phase != CheckRunCreatePhase.LEGACY && phase != CheckRunCreatePhase.ABANDONED &&
+            publicationKind == CheckRunPublicationKind.PROMOTION &&
             (externalId.isBlank() || desired == null)
         ) return null
         if ((phase == CheckRunCreatePhase.ACTIVE || phase == CheckRunCreatePhase.COMPLETED) && runId == null) return null
@@ -372,6 +458,8 @@ class OpenCheckRunRegistry(
             createPhase = phase,
             pendingUpdate = pendingUpdate,
             policyOutcome = policyOutcome,
+            publicationKind = publicationKind,
+            publicationIntent = publicationIntent,
         )
     }
 
@@ -431,6 +519,140 @@ class OpenCheckRunRegistry(
         )
     }
 
+    private fun encodePublicationIntent(intent: DurableCheckRunPublicationIntent): String = buildList {
+        add(intent.action.name)
+        add(encodeField(intent.label))
+        add(intent.generation.toString())
+        add(intent.queuedAtMillis.toString())
+        add(intent.attempts.toString())
+        add(intent.nextAttemptAtMillis.toString())
+        add(intent.lastError?.let(::encodeField) ?: NULL_FIELD)
+        add(intent.request?.let(::encodeCheckRunRequest)?.let(::encodeField) ?: NULL_FIELD)
+        if (intent.origin != CheckRunPublicationOrigin.LIFECYCLE) {
+            add(intent.origin.name)
+            add(intent.inferredWrite?.generation?.toString() ?: NULL_FIELD)
+            add(intent.inferredWrite?.conclusion?.name ?: NULL_FIELD)
+        }
+    }.joinToString(":")
+
+    private fun decodePublicationIntent(value: String): DurableCheckRunPublicationIntent? {
+        val fields = value.split(':')
+        if (fields.size != 8 && fields.size != 11) return null
+        val action = runCatching { CheckRunPublicationAction.valueOf(fields[0]) }.getOrNull() ?: return null
+        val label = decodeField(fields[1]) ?: return null
+        val generation = fields[2].toLongOrNull()?.takeIf { it > 0 } ?: return null
+        val queuedAt = fields[3].toLongOrNull() ?: return null
+        val attempts = fields[4].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val nextAttempt = fields[5].toLongOrNull() ?: return null
+        val lastError = if (fields[6] == NULL_FIELD) null else decodeField(fields[6]) ?: return null
+        val request = if (fields[7] == NULL_FIELD) null else decodeField(fields[7])?.let(::decodeCheckRunRequest) ?: return null
+        if ((action == CheckRunPublicationAction.PUBLISH) != (request != null)) return null
+        if (action == CheckRunPublicationAction.LOOKUP_ONLY && label.isBlank()) return null
+        val origin = if (fields.size == 11) {
+            runCatching { CheckRunPublicationOrigin.valueOf(fields[8]) }.getOrNull() ?: return null
+        } else CheckRunPublicationOrigin.LIFECYCLE
+        val inferredWrite = if (fields.size == 11 && (fields[9] != NULL_FIELD || fields[10] != NULL_FIELD)) {
+            val writtenGeneration = fields[9].toLongOrNull()?.takeIf { it > 0 } ?: return null
+            val writtenConclusion = runCatching { CheckRunConclusion.valueOf(fields[10]) }.getOrNull() ?: return null
+            InferredCheckRunWrite(writtenGeneration, writtenConclusion)
+        } else null
+        when (origin) {
+            CheckRunPublicationOrigin.LIFECYCLE -> if (fields.size != 8) return null
+            CheckRunPublicationOrigin.FALLBACK -> {
+                if (request?.status != CheckRunStatus.COMPLETED || request.conclusion == null) return null
+                if (inferredWrite != null && inferredWrite != InferredCheckRunWrite(generation, request.conclusion)) return null
+            }
+            CheckRunPublicationOrigin.QUEUE_CANCELLATION -> {
+                if (request?.status != CheckRunStatus.COMPLETED || request.conclusion != CheckRunConclusion.CANCELLED) return null
+                if (inferredWrite != null && inferredWrite.generation >= generation) return null
+            }
+        }
+        return DurableCheckRunPublicationIntent(
+            action = action,
+            request = request,
+            label = label,
+            generation = generation,
+            queuedAtMillis = queuedAt,
+            attempts = attempts,
+            nextAttemptAtMillis = nextAttempt,
+            lastError = lastError,
+            origin = origin,
+            inferredWrite = inferredWrite,
+        )
+    }
+
+    private fun encodeCheckRunRequest(request: CheckRunRequest): String {
+        val annotations = request.annotations.joinToString(",") { annotation ->
+            listOf(
+                encodeField(annotation.path),
+                annotation.startLine.toString(),
+                annotation.endLine.toString(),
+                annotation.level.name,
+                encodeField(annotation.message),
+                annotation.title?.let(::encodeField) ?: NULL_FIELD,
+            ).joinToString(".")
+        }
+        return listOf(
+            encodeField(request.name),
+            encodeField(request.headSha),
+            request.status.name,
+            request.conclusion?.name ?: NULL_FIELD,
+            encodeField(request.outputTitle),
+            encodeField(request.outputSummary),
+            request.detailsUrl?.let(::encodeField) ?: NULL_FIELD,
+            request.outputText?.let(::encodeField) ?: NULL_FIELD,
+            annotations,
+            request.startedAt?.let(::encodeField) ?: NULL_FIELD,
+            request.completedAt?.let(::encodeField) ?: NULL_FIELD,
+            request.externalId?.let(::encodeField) ?: NULL_FIELD,
+        ).joinToString(":")
+    }
+
+    private fun decodeCheckRunRequest(value: String): CheckRunRequest? {
+        val fields = value.split(':')
+        if (fields.size != 12) return null
+        val name = decodeField(fields[0]) ?: return null
+        val headSha = decodeField(fields[1]) ?: return null
+        val status = runCatching { CheckRunStatus.valueOf(fields[2]) }.getOrNull() ?: return null
+        val conclusion = if (fields[3] == NULL_FIELD) null else runCatching {
+            CheckRunConclusion.valueOf(fields[3])
+        }.getOrNull() ?: return null
+        val title = decodeField(fields[4]) ?: return null
+        val summary = decodeField(fields[5]) ?: return null
+        val detailsUrl = if (fields[6] == NULL_FIELD) null else decodeField(fields[6]) ?: return null
+        val outputText = if (fields[7] == NULL_FIELD) null else decodeField(fields[7]) ?: return null
+        val annotations = if (fields[8].isEmpty()) emptyList() else fields[8].split(',').map { encoded ->
+            val annotation = encoded.split('.')
+            if (annotation.size != 6) return null
+            CheckRunAnnotation(
+                path = decodeField(annotation[0]) ?: return null,
+                startLine = annotation[1].toIntOrNull()?.takeIf { it > 0 } ?: return null,
+                endLine = annotation[2].toIntOrNull()?.takeIf { it > 0 } ?: return null,
+                level = runCatching { CheckRunAnnotationLevel.valueOf(annotation[3]) }.getOrNull() ?: return null,
+                message = decodeField(annotation[4]) ?: return null,
+                title = if (annotation[5] == NULL_FIELD) null else decodeField(annotation[5]) ?: return null,
+            )
+        }
+        if (annotations.size > 50) return null
+        val startedAt = if (fields[9] == NULL_FIELD) null else decodeField(fields[9]) ?: return null
+        val completedAt = if (fields[10] == NULL_FIELD) null else decodeField(fields[10]) ?: return null
+        val externalId = if (fields[11] == NULL_FIELD) null else decodeField(fields[11]) ?: return null
+        return CheckRunRequest(
+            name = name,
+            headSha = headSha,
+            status = status,
+            conclusion = conclusion,
+            outputTitle = title,
+            outputSummary = summary,
+            detailsUrl = detailsUrl,
+            outputText = outputText,
+            annotations = annotations,
+            startedAt = startedAt,
+            completedAt = completedAt,
+            externalId = externalId,
+        )
+    }
+
     private fun parseStatus(value: String): CheckRunStatus? =
         CheckRunStatus.entries.firstOrNull { it.apiValue == value }
 
@@ -473,3 +695,36 @@ enum class CheckRunCreatePhase {
     ABANDONED,
     LEGACY,
 }
+
+enum class CheckRunPublicationKind {
+    PROMOTION,
+    STANDALONE_SKIP,
+    STANDALONE_REUSE,
+}
+
+enum class CheckRunPublicationAction {
+    PUBLISH,
+    LOOKUP_ONLY,
+}
+
+enum class CheckRunPublicationOrigin {
+    LIFECYCLE,
+    FALLBACK,
+    QUEUE_CANCELLATION,
+}
+
+/** A terminal fallback was durably recorded immediately before its HTTP write. */
+data class InferredCheckRunWrite(val generation: Long, val conclusion: CheckRunConclusion)
+
+data class DurableCheckRunPublicationIntent(
+    val action: CheckRunPublicationAction,
+    val request: CheckRunRequest?,
+    val label: String,
+    val generation: Long,
+    val queuedAtMillis: Long,
+    val attempts: Int = 0,
+    val nextAttemptAtMillis: Long = queuedAtMillis,
+    val lastError: String? = null,
+    val origin: CheckRunPublicationOrigin = CheckRunPublicationOrigin.LIFECYCLE,
+    val inferredWrite: InferredCheckRunWrite? = null,
+)

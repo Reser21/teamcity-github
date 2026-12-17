@@ -1,5 +1,6 @@
 package io.github.dlachouette.teamcity.github.report
 
+import io.github.dlachouette.teamcity.github.api.CheckRunConclusion
 import io.github.dlachouette.teamcity.github.api.CheckRunStatus
 import io.github.dlachouette.teamcity.github.testsupport.LoggerBootstrap
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -30,11 +31,72 @@ class OpenCheckRunRegistryTest {
             registry.snapshot(),
         )
         assertTrue(registry.flush())
-        assertTrue(file.readText().startsWith("v2\t"))
+        assertTrue(file.readText().startsWith("v5\t"))
 
         val reloaded = OpenCheckRunRegistry(file, now = { 123 }).also { assertTrue(it.load()) }
         assertEquals(registry.snapshot(), reloaded.snapshot())
         assertEquals(CheckRunCreatePhase.LEGACY, reloaded.entry(1)?.createPhase)
+    }
+
+    // The pre-dispatcher compactor used v4 for snapshots with policy outcomes.
+    private val policySnapshot = "v4\t1\tQ0k\tb3duZXIvcmVwbw\tQ0k\tYWJj\tdGNnaDox\t\tcompleted\t\tUNCERTAIN\tfalse\t1000\t" +
+        "FILTER_SKIP:skipped:U2tpcHBlZA:U2tpcHBlZCBieSBmaWx0ZXI:~:~:~:true:~:~\n"
+
+    @Test
+    fun `legacy policy snapshot and journal replay before current events`(@TempDir tmp: Path) {
+        val file = tmp.resolve("runs.tsv").toFile()
+        val namespace = "74a189c5-96cd-45b7-8fe6-c3edd43f183e"
+        file.writeText(
+            policySnapshot +
+                "v2\t2\tQ0k\tb3duZXIvcmVwbw\tQ0k\tZGVm\tdGNnaDoy\t\tqueued\t\tRESERVED\tfalse\t2000\n" +
+                "v3\tN\t$namespace\n" +
+                "v3\tU\t2\tQ0k\tb3duZXIvcmVwbw\tQ0k\tZGVm\tdGNnaDoy\t22\tqueued\tqueued\tACTIVE\tfalse\t2000\n",
+        )
+        val policy = OpenCheckRunRegistry.Entry(
+            1, "CI", "abc", 1000, "owner/repo", "CI", "tcgh:1",
+            desiredStatus = CheckRunStatus.COMPLETED,
+            createPhase = CheckRunCreatePhase.UNCERTAIN,
+            policyOutcome = CheckRunPolicyOutcome(
+                PolicyOutcomeKind.FILTER_SKIP, CheckRunConclusion.SKIPPED, "Skipped", "Skipped by filter", committed = true,
+            ),
+        )
+        val queued = OpenCheckRunRegistry.Entry(
+            2, "CI", "def", 2000, "owner/repo", "CI", "tcgh:2", checkRunId = 22,
+            desiredStatus = CheckRunStatus.QUEUED, confirmedStatus = CheckRunStatus.QUEUED,
+            createPhase = CheckRunCreatePhase.ACTIVE,
+        )
+        val registry = OpenCheckRunRegistry(file)
+        assertTrue(registry.load())
+        assertTrue(registry.available)
+        assertEquals(namespace, registry.correlationNamespace())
+        assertEquals(listOf(policy, queued), registry.snapshot())
+
+        val started = queued.copy(desiredStatus = CheckRunStatus.IN_PROGRESS)
+        assertTrue(registry.save(started))
+        assertTrue(registry.flush())
+        assertTrue(file.readLines().last().startsWith("v4\tU\t"))
+        val restarted = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+        assertEquals(namespace, restarted.correlationNamespace())
+        assertEquals(listOf(policy, started), restarted.snapshot())
+    }
+
+    @Test
+    fun `malformed duplicate or post-journal v4 snapshots still disable writes`(@TempDir tmp: Path) {
+        listOf(
+            policySnapshot.replace("FILTER_SKIP", "UNKNOWN"),
+            policySnapshot.substringBefore("FILTER_SKIP") + "\n",
+            policySnapshot + policySnapshot,
+            "v3\tN\t74a189c5-96cd-45b7-8fe6-c3edd43f183e\n" + policySnapshot,
+            "v4\tU\t1\n",
+            "v4\tX\t1\n",
+        ).forEachIndexed { index, contents ->
+            val file = tmp.resolve("bad-$index.tsv").toFile().apply { writeText(contents) }
+            val registry = OpenCheckRunRegistry(file)
+            assertFalse(registry.load())
+            assertFalse(registry.available)
+            assertFalse(registry.flush())
+            assertEquals(contents, file.readText())
+        }
     }
 
     @Test
@@ -136,12 +198,12 @@ class OpenCheckRunRegistryTest {
             assertTrue(registry.flush())
         }
 
-        assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, file.readLines().count { it.startsWith("v2\t") })
+        assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, file.readLines().count { it.startsWith("v5\t") })
         assertTrue(file.readLines().last().startsWith("v3\tN\t"), "the snapshot preserves its installation namespace")
 
         assertTrue(registry.save(OpenCheckRunRegistry.Entry(1, "Bt_1", "updated-sha", 1)))
         assertTrue(registry.flush())
-        assertTrue(file.readLines().last().startsWith("v3\tU\t"), "a single changed row is appended")
+        assertTrue(file.readLines().last().startsWith("v4\tU\t"), "a single changed row is appended")
 
         val reloaded = OpenCheckRunRegistry(file, now = { 1_000 }).also { assertTrue(it.load()) }
         assertEquals(OpenCheckRunRegistry.MAX_JOURNAL_EVENTS, reloaded.size())

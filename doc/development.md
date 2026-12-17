@@ -66,9 +66,11 @@ teamcity-github/
     │       ├── labels/    LabelRules, PrLabeler, AppliedLabelsStore
     │       ├── queue/     DraftBuildQueueCleaner + QueueCleanupPolicy, DraftAwareBuildFilter,
     │       │              ObsoleteBuildPolicy, PassedBuildLookup
-    │       ├── report/    BuildStatusCheckRunPublisher, DraftCheckRunReporter, BuildTimeline,
+    │       ├── report/    BuildStatusCheckRunPublisher, CheckRunPublicationDispatcher,
+    │       │              CheckRunPublicationPolicy, DraftCheckRunReporter, BuildTimeline,
     │       │              TestReport, FailureClassifier, BuildProblemAnnotations,
-    │       │              OpenCheckRunRegistry, QueueEstimate, CheckNameCollisionDetector,
+    │       │              OpenCheckRunRegistry, StandaloneCheckRunDeduplicator,
+    │       │              QueueEstimate, CheckNameCollisionDetector,
     │       │              RequiredCheckAudit, ReportHelpers
     │       └── web/       the inbound and UI layer (~25 files): PullRequestEventListener, AutoAssign,
     │                      webhook, info, health, metrics, external API, admin console,
@@ -182,7 +184,8 @@ covering the pure logic; a representative sample:
 | `RecentEventsLogTest` | Ring buffer capacity, FIFO eviction, thread safety. |
 | `PrBuildEnricherTest` | Pure helper that computes build number + tag enrichment from PR info. |
 | `PrPromotionTaggerTest` | Pure helper that computes the draft/ready tag plan on the promotion. |
-| `DraftCheckRunReporterTest` | Pure helper that decides whether to emit a Check Run + the shape of the request. |
+| `DraftCheckRunReporterTest` | Durable webhook-only deduplication across restart, including ambiguous creates and explicit rejection. |
+| `CheckRunPublicationDispatcherTest` | Controlled loopback GitHub HTTP, stalled callbacks, promotion ordering, saturation, parallel workers, restart recovery, ambiguous writes, and retry gates. |
 | `BuildStatusCheckRunPublisherTest` | TC `Status` -> GitHub Check Run conclusion mapping, summary truncation, `isOptedIn`. |
 | `PrParameterProviderTest` | Pure helper that maps branch + PR state to the published `teamcity.github.bridge.*` parameters, the non-PR defaults, and the legacy aliases. |
 | `PluginSettingsStorageTest` | Atomic read/write round-trips for the plugin's properties file. |

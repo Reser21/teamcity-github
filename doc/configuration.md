@@ -273,17 +273,22 @@ the tables above, plus, once a managed App exists (v1.7.0+), `app.id`,
 
 Two **stores** live apart from it, under
 `<TC_DATA_DIR>/system/pluginData/teamcity-github-bridge/` (1.11.0+):
-`open-check-runs.tsv` (the lifecycle Check Run id, promotion identity and
-recovery state; open entries are reconciled after startup and every ten
-minutes) and `applied-labels.tsv` (labels the bridge added, so one removed by
-hand is not put back). The Check Run ledger appends changed rows and compacts
-its journal after 512 updates or 1 MiB. It retains terminal rows for up to 90
-days, capped at 4,096 rows; a durable installation namespace and stable
-promotion correlation let a later callback recover the exact remote run after
-its terminal row ages out. Active and unresolved legacy rows stay until they
-can be concluded, so a persistently stuck build or unavailable repository
-configuration can still grow the active set. Preserve `open-check-runs.tsv`
-across server restarts.
+`open-check-runs.tsv` (the lifecycle Check Run id, promotion identity,
+serialized publication requests, and recovery state; pending work is scanned
+at startup and open rows are reconciled every ten minutes) and
+`applied-labels.tsv` (labels the bridge added, so one removed by hand is not
+put back). The Check Run ledger never stores credentials. It appends changed
+rows and compacts its journal after 512 updates or 1 MiB. It retains terminal
+rows for up to 90 days, capped at 4,096 rows; a durable installation namespace
+and stable promotion correlation let a later callback recover the exact
+remote run after its terminal row ages out. Active and unresolved legacy rows
+stay until they can be concluded, so a persistently stuck build or unavailable
+repository configuration can still grow the active set. Preserve
+`open-check-runs.tsv` across server restarts and back it up before upgrades if
+you may need to roll back. An older plugin release cannot read the newer
+intent-row format; restore its matching pre-upgrade copy before rollback. A
+missing or damaged registry pauses Check Run writes rather than guessing which
+remote run to change.
 If an older four-column row is found, it is loaded and migrated, but it has no
 GitHub run id or correlation key; the plugin leaves it unresolved rather than
 guessing which same-name run to change. A missing or damaged registry pauses

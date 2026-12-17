@@ -948,7 +948,8 @@ open class GitHubClient {
             val externalId = node.path("external_id").takeIf { it.isTextual }?.asText()
             val statusValue = node.path("status").takeIf { it.isTextual }?.asText() ?: return null
             val status = CheckRunStatus.entries.firstOrNull { it.apiValue == statusValue } ?: return null
-            return CheckRunSummary(id, externalId, name, headSha, status)
+            val conclusion = CheckRunConclusion.entries.firstOrNull { it.apiValue == node.path("conclusion").asText() }
+            return CheckRunSummary(id, externalId, name, headSha, status, conclusion)
         }
 
         // Public for testing — verifies the POST shape, including the Check
@@ -1026,6 +1027,7 @@ data class CheckRunSummary(
     val name: String,
     val headSha: String,
     val status: CheckRunStatus,
+    val conclusion: CheckRunConclusion? = null,
 )
 
 data class CheckRunPage(val totalCount: Int, val runs: List<CheckRunSummary>)

@@ -307,7 +307,9 @@ curl https://<TC_HOST>/app/teamcity-github-bridge/health
 Exposes the plugin's in-process counters in
 [Prometheus text exposition format](https://prometheus.io/docs/instrumenting/exposition_formats/).
 Anonymous (same trust posture as `/health` and `/info`). Counters
-are process-lifetime totals and reset on server restart.
+are process-lifetime totals and reset on server restart. This route also
+exports the durable publication backlog gauge; the authenticated JSON metrics
+route contains counters only.
 
 ### Request
 
@@ -333,6 +335,20 @@ bridge_builds_stopped_total 5
 bridge_check_runs_failed_total 0
 # TYPE bridge_check_runs_posted_total counter
 bridge_check_runs_posted_total 84
+# TYPE bridge_check_run_publication_backlog gauge
+bridge_check_run_publication_backlog 0
+# TYPE bridge_check_run_publication_failures_total counter
+bridge_check_run_publication_failures_total 2
+# TYPE bridge_check_run_publication_retries_total counter
+bridge_check_run_publication_retries_total 1
+# TYPE bridge_check_run_publication_latency_ms_sum_total counter
+bridge_check_run_publication_latency_ms_sum_total 34
+# TYPE bridge_check_run_publication_latency_ms_count_total counter
+bridge_check_run_publication_latency_ms_count_total 7
+# TYPE bridge_check_run_publication_attempt_ms_sum_total counter
+bridge_check_run_publication_attempt_ms_sum_total 412
+# TYPE bridge_check_run_publication_attempt_ms_count_total counter
+bridge_check_run_publication_attempt_ms_count_total 7
 # TYPE bridge_webhooks_received_total counter
 bridge_webhooks_received_total 128
 # TYPE bridge_webhooks_rejected_total counter
@@ -352,6 +368,11 @@ bridge_webhooks_too_large_total 0
 | `fork_events_ignored` | An event is dropped because the pull request's head lives in a fork — the bridge is attached to one repository, never to its forks. |
 | `check_runs_posted` | A GitHub Check Run is published successfully. |
 | `check_runs_failed` | Publishing a Check Run fails. |
+| `check_run_publication_backlog` (gauge) | Durable publication intents not yet acknowledged, including work running or waiting for retry. |
+| `check_run_publication_failures` | Worker attempts that failed or returned without acknowledging their durable intent. |
+| `check_run_publication_retries` | Publication attempts after the first attempt for an intent. |
+| `check_run_publication_latency_ms_sum` / `_count` | Cumulative time from durable enqueue to first worker attempt. |
+| `check_run_publication_attempt_ms_sum` / `_count` | Cumulative time spent in worker attempts, including token resolution and GitHub calls. |
 | `builds_enqueued` | A build is added to the queue. |
 | `builds_cancelled` | A **queued** build is removed (a closed/merged PR, the gate). |
 | `builds_stopped` | A **running** build is stopped because its result had nowhere left to go — a new push, or a closed/merged PR (v1.10.0+, `cancelObsolete.enabled`). Kept apart from `builds_cancelled` because this one is agent time the bridge gave back. |
