@@ -620,6 +620,7 @@ class BuildStatusCheckRunPublisher(
             target?.promotionId ?: build.buildPromotion.id,
             request,
             "completed (${mapping.conclusion.apiValue})",
+            backfillOnly = target != null,
         )
     }
 
@@ -887,15 +888,21 @@ class BuildStatusCheckRunPublisher(
                 "listening). Re-run the check to build it again.",
             detailsUrl = safeUrl { webLinks.getConfigurationHomePageUrl(buildType) },
         )
-        return post(ctx, entry.promotionId, request, "reconciled/vanished")
+        return post(ctx, entry.promotionId, request, "reconciled/vanished", backfillOnly = true)
     }
 
-    private fun post(ctx: PrBuildContext, promotionId: Long, request: CheckRunRequest, label: String): Boolean {
+    private fun post(
+        ctx: PrBuildContext,
+        promotionId: Long,
+        request: CheckRunRequest,
+        label: String,
+        backfillOnly: Boolean = false,
+    ): Boolean {
         if (serverSettings.dryRun()) {
             LOG.info("[dry-run] would publish $label Check Run for ${ctx.repo.slug}@${ctx.headSha}")
             return false
         }
-        val ok = lifecycle.enqueuePublication(identityFor(promotionId, ctx), ctx.repo, request, label)
+        val ok = lifecycle.enqueuePublication(identityFor(promotionId, ctx), ctx.repo, request, label, backfillOnly)
         if (!ok) {
             metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
             LOG.warn("Could not durably queue Check Run publication ($label) for ${ctx.repo.slug}@${ctx.headSha}")

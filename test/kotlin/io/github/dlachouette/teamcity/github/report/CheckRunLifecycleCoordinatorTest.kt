@@ -703,6 +703,56 @@ class CheckRunLifecycleCoordinatorTest {
     }
 
     @Test
+    fun `a history backfill cannot replace a queued cancellation while the worker is delayed`(@TempDir tmp: Path) {
+        var now = 1000L
+        val file = tmp.resolve("runs.tsv").toFile()
+        val registry = OpenCheckRunRegistry(file, now = { now })
+        val remote = FakeGitHubClient()
+        val coordinator = CheckRunLifecycleCoordinator(registry, remote)
+        val identity = identity(76)
+        assertTrue(coordinator.enqueuePublication(identity, repo, request(CheckRunStatus.QUEUED, "Queued"), "queued"))
+        now += BuildStatusCheckRunPublisher.RECONCILE_GRACE_MS + 1
+        val stale = registry.promotionOpenEntries().single()
+        assertEquals(
+            ReconcileAction.PUBLISH_LATEST_ON_COMMIT,
+            BuildStatusCheckRunPublisher.decideReconcile(
+                ageMs = now - stale.openedAt, stillQueued = false, associatedPresent = false, associatedFinished = false,
+            ),
+        )
+
+        val cancellation = request(CheckRunStatus.COMPLETED, "Cancelled before start", CheckRunConclusion.CANCELLED)
+        assertTrue(coordinator.enqueuePublication(identity, repo, cancellation, "queue-removed/cancelled"))
+        val pending = registry.entry(identity.promotionId)?.publicationIntent
+        val history = request(CheckRunStatus.COMPLETED, "Previous build passed", CheckRunConclusion.SUCCESS)
+        assertTrue(coordinator.enqueuePublication(identity, repo, history, "completed (success)", backfillOnly = true))
+        assertEquals(pending, registry.entry(identity.promotionId)?.publicationIntent)
+        assertTrue(coordinator.abandon(identity.promotionId), "expiry cannot discard the pending cancellation either")
+        assertEquals(pending, registry.entry(identity.promotionId)?.publicationIntent)
+
+        val restarted = OpenCheckRunRegistry(file, now = { now }).also { assertTrue(it.load()) }
+        assertEquals(
+            CheckRunPublicationAttempt.ACKNOWLEDGED,
+            CheckRunLifecycleCoordinator(restarted, remote).processPublication(identity, "token", repo, "api"),
+        )
+        assertEquals(CheckRunConclusion.CANCELLED, remote.creates.single().conclusion)
+        assertEquals(cancellation.outputTitle, remote.creates.single().outputTitle)
+        assertTrue(remote.updates.isEmpty())
+    }
+
+    @Test
+    fun `a deferred promotion with no terminal payload can still use history`(@TempDir tmp: Path) {
+        val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile())
+        val remote = FakeGitHubClient()
+        val coordinator = CheckRunLifecycleCoordinator(registry, remote)
+        val identity = identity(77)
+        assertTrue(coordinator.deferUntilOutcome(identity))
+        val history = request(CheckRunStatus.COMPLETED, "Previous build passed", CheckRunConclusion.SUCCESS)
+        assertTrue(coordinator.enqueuePublication(identity, repo, history, "completed (success)", backfillOnly = true))
+        assertEquals(CheckRunPublicationAttempt.ACKNOWLEDGED, coordinator.processPublication(identity, "token", repo, "api"))
+        assertEquals(CheckRunConclusion.SUCCESS, remote.creates.single().conclusion)
+    }
+
+    @Test
     fun `a completed cancellation cannot be regressed by late queued or started callbacks`(@TempDir tmp: Path) {
         val fake = FakeGitHubClient()
         val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile())

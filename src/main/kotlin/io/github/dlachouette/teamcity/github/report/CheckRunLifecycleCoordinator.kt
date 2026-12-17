@@ -71,6 +71,7 @@ class CheckRunLifecycleCoordinator(
         repo: RepoCoords,
         request: CheckRunRequest,
         label: String,
+        backfillOnly: Boolean = false,
     ): Boolean = registry.withPromotionLock(identity.promotionId) {
         if (!checkUsable(identity, repo)) return@withPromotionLock false
         if (request.name != identity.checkName || request.headSha != identity.headSha) {
@@ -93,6 +94,12 @@ class CheckRunLifecycleCoordinator(
         if (existing?.createPhase == CheckRunCreatePhase.COMPLETED) return@withPromotionLock true
         if (existing?.createPhase == CheckRunCreatePhase.ABANDONED) return@withPromotionLock false
 
+        // A sweep may have read the queue before the cancellation callback.
+        // Check the durable payload under the promotion lock, not the snapshot
+        // or desiredStatus (also COMPLETED for a deferred, unknown outcome).
+        if (backfillOnly && existing?.publicationIntent?.request?.status == CheckRunStatus.COMPLETED) {
+            return@withPromotionLock true
+        }
         val desired = maxStatus(existing?.desiredStatus, request.status)
         if (existing?.desiredStatus != null && rank(request.status) < rank(existing.desiredStatus)) {
             return@withPromotionLock true
@@ -478,6 +485,9 @@ class CheckRunLifecycleCoordinator(
                 return@withPromotionLock AbandonPreparation.Finished(false)
             }
             if (entry.policyOutcome != null) return@withPromotionLock AbandonPreparation.Finished(true)
+            if (terminalRequest == null && entry.publicationIntent?.request?.status == CheckRunStatus.COMPLETED) {
+                return@withPromotionLock AbandonPreparation.Finished(true)
+            }
             if (entry.createPhase == CheckRunCreatePhase.COMPLETED || entry.createPhase == CheckRunCreatePhase.ABANDONED) {
                 return@withPromotionLock AbandonPreparation.Finished(true)
             }
