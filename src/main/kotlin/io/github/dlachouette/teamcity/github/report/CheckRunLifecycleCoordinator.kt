@@ -731,7 +731,9 @@ class CheckRunLifecycleCoordinator(
         }
         val intent = entry.policyOutcome ?: return false
         val committed = intent.copy(committed = true)
-        val phase = intent.previousPhase ?: CheckRunCreatePhase.RESERVED
+        // Only the first commit leaves POLICY_PENDING. A legacy committed
+        // outcome may already have reached GitHub before the server stopped.
+        val phase = if (intent.committed) entry.createPhase else intent.previousPhase ?: CheckRunCreatePhase.RESERVED
         val request = requestFor(committed, identity)
         if (intent.committed && entry.publicationIntent?.request == request) return true
         val publication = entry.publicationIntent ?: DurableCheckRunPublicationIntent(

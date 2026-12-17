@@ -343,6 +343,59 @@ class CheckRunLifecycleCoordinatorTest {
     }
 
     @Test
+    fun `sweeping a committed legacy policy after an ambiguous create never posts twice`(@TempDir tmp: Path) {
+        val identity = identity(75)
+        for (phase in listOf(CheckRunCreatePhase.UNCERTAIN, CheckRunCreatePhase.POSTING)) {
+            val file = tmp.resolve("$phase.tsv").toFile()
+            file.writeText(
+                "v3\tN\t74a189c5-96cd-45b7-8fe6-c3edd43f183e\n" +
+                    "v3\tU\t75\tQnRfQQ\tb3duZXIvcmVwbw\tVGVhbUNpdHkgLyBCdWlsZA\tc2hh\tdGNnaDo3NQ\t" +
+                    "\tcompleted\t\t$phase\tfalse\t1000\tFILTER_SKIP:skipped:U2tpcHBlZA:U2tpcHBlZCBieSBmaWx0ZXI:~:~:~:true:~:~\n",
+            )
+            val registry = OpenCheckRunRegistry(file, now = { 1001 }).also { assertTrue(it.load()) }
+            val remote = FakeGitHubClient()
+            val coordinator = CheckRunLifecycleCoordinator(registry, remote)
+            val entry = registry.promotionOpenEntries().single()
+            assertNull(entry.publicationIntent)
+            assertTrue(entry.policyOutcome?.committed == true)
+
+            val result = reconcilePreparedPolicyOutcome(
+                entry = entry,
+                lookup = BuildPromotionLookup.Missing,
+                onUnavailable = { error("lookup succeeded") },
+                rollback = { error("already committed") },
+                currentEntry = { registry.entry(identity.promotionId) },
+                buildMatches = { _, _ -> false },
+                publishAssociatedBuild = { _, _ -> error("no build") },
+                commitOutcome = { _, _ ->
+                    assertTrue(coordinator.commitPolicyOutcomeDurable(identity, repo, "policy-outcome/reconciliation"))
+                },
+            )
+            assertEquals(PreparedPolicyOutcomeResult.Handled, result)
+            assertEquals(
+                CheckRunPublicationAttempt.RETRYABLE_FAILURE,
+                coordinator.processPublication(identity, "token", repo, "api"),
+            )
+            assertEquals(listOf("tcgh:75"), remote.lookups)
+            assertTrue(remote.creates.isEmpty())
+            assertEquals(CheckRunCreatePhase.UNCERTAIN, registry.entry(identity.promotionId)?.createPhase)
+
+            val restarted = OpenCheckRunRegistry(file, now = { 1002 }).also { assertTrue(it.load()) }
+            remote.lookupHandler = { externalId ->
+                CheckRunLookup.Found(CheckRunSummary(812, externalId, identity.checkName, identity.headSha, CheckRunStatus.COMPLETED))
+            }
+            assertEquals(
+                CheckRunPublicationAttempt.ACKNOWLEDGED,
+                CheckRunLifecycleCoordinator(restarted, remote).processPublication(identity, "token", repo, "api"),
+            )
+            assertEquals(812L, restarted.entry(identity.promotionId)?.checkRunId)
+            assertNull(restarted.entry(identity.promotionId)?.publicationIntent)
+            assertTrue(remote.creates.isEmpty())
+            assertTrue(remote.updates.isEmpty())
+        }
+    }
+
+    @Test
     fun `prepared outcome survives lookup failure and own finished failure wins after restart`(@TempDir tmp: Path) {
         val file = tmp.resolve("runs.tsv").toFile()
         val originalRegistry = OpenCheckRunRegistry(file)
