@@ -421,6 +421,12 @@ sequenceDiagram
   a durable publication intent before the lock is released; the worker does
   the later HTTP work outside that lock. This preserves the queue cleaner's
   associated-build authority when a finish callback races removal.
+- A reconciled outcome inferred from a different historical build (or a
+  vanished promotion) cannot replace an explicit terminal callback. If it is
+  already being published when an explicit queue cancellation arrives, the
+  cancellation survives as a newer durable generation. After verifying the
+  inferred conclusion on the same Check Run id, the worker can correct it
+  with PATCH; actual build and policy completions are not reopened.
 - `DraftCheckRunReporter` shares the same worker path for webhook-only skipped
   and reused-success rows. Those requests have no promotion `external_id`:
   their durable dedup key is one per BuildType and SHA. A confirmed or uncertain

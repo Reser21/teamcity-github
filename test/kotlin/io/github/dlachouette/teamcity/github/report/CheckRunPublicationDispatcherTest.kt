@@ -78,6 +78,117 @@ class CheckRunPublicationDispatcherTest {
     }
 
     @Test
+    fun `an in-flight history POST cannot acknowledge a newer queue cancellation`(@TempDir tmp: Path) =
+        historyWriteRace(tmp, assignedRun = false)
+
+    @Test
+    fun `an in-flight history PATCH cannot acknowledge a newer queue cancellation`(@TempDir tmp: Path) =
+        historyWriteRace(tmp, assignedRun = true)
+
+    @Test
+    fun `a lost history POST and lost corrective PATCH recover after restarts without another POST or PATCH`(@TempDir tmp: Path) =
+        historyWriteRace(tmp, assignedRun = false, loseHistoryResponse = true, loseCancellationResponse = true)
+
+    @Test
+    fun `a lost history PATCH is verified before publishing the newer cancellation`(@TempDir tmp: Path) =
+        historyWriteRace(tmp, assignedRun = true, loseHistoryResponse = true)
+
+    @Test
+    fun `an in-flight real completion is not reopened like a history fallback`(@TempDir tmp: Path) =
+        historyWriteRace(tmp, assignedRun = true, knownCompletion = true)
+
+    private fun historyWriteRace(
+        tmp: Path,
+        assignedRun: Boolean,
+        loseHistoryResponse: Boolean = false,
+        loseCancellationResponse: Boolean = false,
+        knownCompletion: Boolean = false,
+    ) {
+        val historyOrigin = if (knownCompletion) CheckRunPublicationOrigin.LIFECYCLE else CheckRunPublicationOrigin.FALLBACK
+        LocalCheckRunHttpServer(
+            holdPosts = !assignedRun,
+            holdPatches = assignedRun,
+            ambiguousFirstPost = !assignedRun && loseHistoryResponse,
+            ambiguousPatchNumbers = buildSet {
+                if (assignedRun && loseHistoryResponse) add(1)
+                if (loseCancellationResponse) add(if (assignedRun) 2 else 1)
+            },
+        ).use { server ->
+            val file = tmp.resolve("runs.tsv").toFile()
+            val registry = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+            val coordinator = CheckRunLifecycleCoordinator(registry, configuredClient())
+            val identity = identity(106)
+            val queued = request(identity, CheckRunStatus.QUEUED)
+            val success = request(identity, CheckRunStatus.COMPLETED)
+            val cancelled = success.copy(conclusion = CheckRunConclusion.CANCELLED, outputTitle = "Cancelled before start")
+            if (assignedRun) {
+                assertTrue(coordinator.publish(identity, "test-token", repo, queued, server.apiBase, "queued"))
+            }
+            assertTrue(coordinator.enqueuePublication(identity, repo, success, "completed (success)", origin = historyOrigin))
+            val fallbackGeneration = registry.entry(identity.promotionId)!!.publicationIntent!!.generation
+
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val worker = pool.submit<CheckRunPublicationAttempt> {
+                    coordinator.processPublication(identity, "test-token", repo, server.apiBase)
+                }
+                val requestEntered = if (assignedRun) server.patchEntered else server.postsEntered
+                assertTrue(requestEntered.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                assertTrue(pool.submit<Boolean> {
+                    coordinator.enqueuePublication(
+                        identity, repo, cancelled, "queue-removed/cancelled", origin = CheckRunPublicationOrigin.QUEUE_CANCELLATION,
+                    )
+                }.get(2, TimeUnit.SECONDS), "a held HTTP response must not block the callback")
+
+                val pending = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }.entry(identity.promotionId)!!.publicationIntent!!
+                assertEquals(fallbackGeneration + 1, pending.generation)
+                assertEquals(cancelled, pending.request)
+                if (knownCompletion) assertNull(pending.inferredWrite)
+                else assertEquals(InferredCheckRunWrite(fallbackGeneration, CheckRunConclusion.SUCCESS), pending.inferredWrite)
+
+                server.releasePosts()
+                server.releasePatches()
+                assertEquals(
+                    if (loseHistoryResponse) CheckRunPublicationAttempt.RETRYABLE_FAILURE else CheckRunPublicationAttempt.ACKNOWLEDGED,
+                    worker.get(WAIT_SECONDS, TimeUnit.SECONDS),
+                )
+                assertEquals("success", server.remoteConclusion(identity.headSha))
+                assertEquals(pending, registry.entry(identity.promotionId)?.publicationIntent)
+
+                val restarted = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+                val recovery = CheckRunLifecycleCoordinator(restarted, configuredClient())
+                assertEquals(
+                    if (loseCancellationResponse) CheckRunPublicationAttempt.RETRYABLE_FAILURE else CheckRunPublicationAttempt.ACKNOWLEDGED,
+                    recovery.processPublication(identity, "test-token", repo, server.apiBase),
+                )
+                if (loseCancellationResponse) {
+                    assertTrue(restarted.entry(identity.promotionId)!!.pendingUpdate)
+                    val afterSecondRestart = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }
+                    assertEquals(
+                        CheckRunPublicationAttempt.ACKNOWLEDGED,
+                        CheckRunLifecycleCoordinator(afterSecondRestart, configuredClient()).processPublication(
+                            identity, "test-token", repo, server.apiBase,
+                        ),
+                    )
+                }
+
+                val settled = OpenCheckRunRegistry(file).also { assertTrue(it.load()) }.entry(identity.promotionId)!!
+                assertEquals(CheckRunCreatePhase.COMPLETED, settled.createPhase)
+                assertEquals(701L, settled.checkRunId)
+                assertNull(settled.publicationIntent)
+                assertEquals(1, server.postCount.get(), "a correction must never create a second run")
+                assertEquals(1, server.remoteRunCount())
+                assertEquals((if (assignedRun) 1 else 0) + (if (knownCompletion) 0 else 1), server.patchCount.get())
+                assertEquals(if (knownCompletion) "success" else "cancelled", server.remoteConclusion(identity.headSha))
+            } finally {
+                server.releasePosts()
+                server.releasePatches()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test
     fun `queue removal commits its local policy result before a racing finish callback`(@TempDir tmp: Path) {
         val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile()).also { assertTrue(it.load()) }
         val coordinator = CheckRunLifecycleCoordinator(registry, configuredClient())
@@ -763,6 +874,8 @@ class CheckRunPublicationDispatcherTest {
         expectedPosts: Int = 1,
         private val ambiguousFirstPost: Boolean = false,
         private val firstPostRejectionStatus: Int? = null,
+        holdPatches: Boolean = false,
+        private val ambiguousPatchNumbers: Set<Int> = emptySet(),
     ) : AutoCloseable {
         private val mapper = ObjectMapper()
         private val httpExecutor = Executors.newCachedThreadPool()
@@ -773,6 +886,8 @@ class CheckRunPublicationDispatcherTest {
         private val closed = java.util.concurrent.atomic.AtomicBoolean()
         val postsEntered = CountDownLatch(expectedPosts)
         private val allowPostResponses = CountDownLatch(if (holdPosts) 1 else 0)
+        val patchEntered = CountDownLatch(1)
+        private val allowPatchResponses = CountDownLatch(if (holdPatches) 1 else 0)
         val listCount = AtomicInteger()
         val postCount = AtomicInteger()
         val patchCount = AtomicInteger()
@@ -788,6 +903,10 @@ class CheckRunPublicationDispatcherTest {
 
         fun releasePosts() {
             allowPostResponses.countDown()
+        }
+
+        fun releasePatches() {
+            allowPatchResponses.countDown()
         }
 
         fun remoteStatus(headSha: String): CheckRunStatus? = remoteRuns.values.firstOrNull { it.headSha == headSha }?.status
@@ -866,10 +985,13 @@ class CheckRunPublicationDispatcherTest {
                 respond(exchange, 404, "{}")
                 return
             }
+            patchEntered.countDown()
+            check(allowPatchResponses.await(WAIT_SECONDS, TimeUnit.SECONDS)) { "controlled PATCH response was not released" }
             run.status = CheckRunStatus.entries.first { it.apiValue == payload.path("status").asText() }
             run.conclusion = payload.path("conclusion").asText(null)
-            patchCount.incrementAndGet()
-            respond(exchange, 200, """{"id":${run.id}}""")
+            if (patchCount.incrementAndGet() in ambiguousPatchNumbers) {
+                respond(exchange, 500, """{"message":"update may have been accepted"}""")
+            } else respond(exchange, 200, """{"id":${run.id}}""")
         }
 
         private fun runNode(run: RemoteRun): JsonNode = mapper.createObjectNode()
@@ -878,6 +1000,7 @@ class CheckRunPublicationDispatcherTest {
             .put("name", run.name)
             .put("head_sha", run.headSha)
             .put("status", run.status.apiValue)
+            .put("conclusion", run.conclusion)
 
         private fun respond(exchange: HttpExchange, status: Int, body: String) {
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -889,6 +1012,7 @@ class CheckRunPublicationDispatcherTest {
         override fun close() {
             closed.set(true)
             releasePosts()
+            releasePatches()
             server.stop(0)
             httpExecutor.shutdownNow()
         }

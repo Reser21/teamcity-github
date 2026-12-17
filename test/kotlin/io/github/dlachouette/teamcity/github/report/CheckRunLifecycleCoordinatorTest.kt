@@ -721,12 +721,15 @@ class CheckRunLifecycleCoordinatorTest {
         )
 
         val cancellation = request(CheckRunStatus.COMPLETED, "Cancelled before start", CheckRunConclusion.CANCELLED)
-        assertTrue(coordinator.enqueuePublication(identity, repo, cancellation, "queue-removed/cancelled"))
+        assertTrue(coordinator.enqueuePublication(
+            identity, repo, cancellation, "queue-removed/cancelled", origin = CheckRunPublicationOrigin.QUEUE_CANCELLATION,
+        ))
         val pending = registry.entry(identity.promotionId)?.publicationIntent
         val history = request(CheckRunStatus.COMPLETED, "Previous build passed", CheckRunConclusion.SUCCESS)
         assertTrue(coordinator.enqueuePublication(identity, repo, history, "completed (success)", backfillOnly = true))
         assertEquals(pending, registry.entry(identity.promotionId)?.publicationIntent)
         assertTrue(coordinator.abandon(identity.promotionId), "expiry cannot discard the pending cancellation either")
+        assertTrue(coordinator.deferUntilOutcome(identity), "an unrelated removal without an outcome does not replace it")
         assertEquals(pending, registry.entry(identity.promotionId)?.publicationIntent)
 
         val restarted = OpenCheckRunRegistry(file, now = { now }).also { assertTrue(it.load()) }

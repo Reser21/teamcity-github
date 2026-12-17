@@ -42,6 +42,8 @@ class CheckRunLifecycleCoordinator(
 
     private val workerLocks = Array(64) { Any() }
 
+    private data class PreparedWrite(val entry: OpenCheckRunRegistry.Entry, val request: CheckRunRequest)
+
     private sealed interface AbandonPreparation {
         data class Finished(val result: Boolean) : AbandonPreparation
         data class PublishTerminal(
@@ -72,6 +74,7 @@ class CheckRunLifecycleCoordinator(
         request: CheckRunRequest,
         label: String,
         backfillOnly: Boolean = false,
+        origin: CheckRunPublicationOrigin = CheckRunPublicationOrigin.LIFECYCLE,
     ): Boolean = registry.withPromotionLock(identity.promotionId) {
         if (!checkUsable(identity, repo)) return@withPromotionLock false
         if (request.name != identity.checkName || request.headSha != identity.headSha) {
@@ -91,13 +94,26 @@ class CheckRunLifecycleCoordinator(
             LOG.debug("Ignoring non-authoritative Check Run callback for promotion ${identity.promotionId} while a policy outcome owns it")
             return@withPromotionLock false
         }
-        if (existing?.createPhase == CheckRunCreatePhase.COMPLETED) return@withPromotionLock true
+        if (origin != CheckRunPublicationOrigin.LIFECYCLE &&
+            (request.status != CheckRunStatus.COMPLETED || request.conclusion == null)
+        ) return@withPromotionLock false
+        if (origin == CheckRunPublicationOrigin.QUEUE_CANCELLATION &&
+            request.conclusion != CheckRunConclusion.CANCELLED
+        ) return@withPromotionLock false
+
+        val pending = existing?.publicationIntent
+        val inferredWrite = pending?.inferredWrite.takeIf { origin == CheckRunPublicationOrigin.QUEUE_CANCELLATION }
+        // Only a direct queue cancellation may correct a still-pending inferred
+        // terminal write. A completed real/policy result remains immutable.
+        if (existing?.createPhase == CheckRunCreatePhase.COMPLETED && inferredWrite == null) return@withPromotionLock true
         if (existing?.createPhase == CheckRunCreatePhase.ABANDONED) return@withPromotionLock false
 
         // A sweep may have read the queue before the cancellation callback.
         // Check the durable payload under the promotion lock, not the snapshot
         // or desiredStatus (also COMPLETED for a deferred, unknown outcome).
-        if (backfillOnly && existing?.publicationIntent?.request?.status == CheckRunStatus.COMPLETED) {
+        if ((backfillOnly || origin == CheckRunPublicationOrigin.FALLBACK) &&
+            pending?.request?.status == CheckRunStatus.COMPLETED
+        ) {
             return@withPromotionLock true
         }
         val desired = maxStatus(existing?.desiredStatus, request.status)
@@ -108,7 +124,7 @@ class CheckRunLifecycleCoordinator(
             warnRegistryUnavailable()
             return@withPromotionLock false
         }
-        val generation = (existing?.publicationIntent?.generation ?: 0L) + 1L
+        val generation = (pending?.generation ?: 0L) + 1L
         val now = registry.nowMillis()
         val intent = DurableCheckRunPublicationIntent(
             action = CheckRunPublicationAction.PUBLISH,
@@ -117,6 +133,8 @@ class CheckRunLifecycleCoordinator(
             generation = generation,
             queuedAtMillis = now,
             nextAttemptAtMillis = now,
+            origin = origin,
+            inferredWrite = inferredWrite,
         )
         val entry = (existing ?: OpenCheckRunRegistry.Entry(
             promotionId = identity.promotionId,
@@ -177,7 +195,7 @@ class CheckRunLifecycleCoordinator(
             return@synchronized CheckRunPublicationAttempt.BLOCKED
         }
         if (entry.createPhase == CheckRunCreatePhase.ABANDONED) return@synchronized CheckRunPublicationAttempt.BLOCKED
-        val ok = publishLocked(identity, accessToken, repo, request, apiBase, intent.label, policyOutcome)
+        val ok = publishLocked(identity, accessToken, repo, request, apiBase, intent.label, intent.generation, policyOutcome)
         if (ok) {
             acknowledgePublication(identity, intent.generation)
             CheckRunPublicationAttempt.ACKNOWLEDGED
@@ -394,7 +412,9 @@ class CheckRunLifecycleCoordinator(
             warnMismatch(identity)
             return@withPromotionLock false
         }
-        if (entry.policyOutcome != null) return@withPromotionLock true
+        if (entry.policyOutcome != null ||
+            entry.publicationIntent?.origin == CheckRunPublicationOrigin.QUEUE_CANCELLATION
+        ) return@withPromotionLock true
         if (entry.createPhase == CheckRunCreatePhase.COMPLETED ||
             (entry.createPhase == CheckRunCreatePhase.ABANDONED && entry.checkRunId != null)
         ) {
@@ -567,7 +587,8 @@ class CheckRunLifecycleCoordinator(
         request: CheckRunRequest,
         apiBase: String,
         label: String,
-        policyOutcome: CheckRunPolicyOutcome? = null,
+        generation: Long,
+        policyOutcome: CheckRunPolicyOutcome?,
     ): Boolean {
         if (!checkUsable(identity, repo)) return false
         if (request.name != identity.checkName || request.headSha != identity.headSha) {
@@ -617,7 +638,11 @@ class CheckRunLifecycleCoordinator(
             return false
         }
 
-        if (entry.createPhase == CheckRunCreatePhase.COMPLETED) return true
+        // A correction must run as its own durable generation, not as part
+        // of the older result being acknowledged by this worker.
+        val correctsFallback = entry.publicationIntent.cancellationCorrection() != null
+        if (correctsFallback && entry.publicationIntent?.generation != generation) return true
+        if (entry.createPhase == CheckRunCreatePhase.COMPLETED && !correctsFallback) return true
         if (entry.createPhase == CheckRunCreatePhase.ABANDONED) return false
 
         val lastDesired = entry.desiredStatus
@@ -637,9 +662,10 @@ class CheckRunLifecycleCoordinator(
             )
             if (resolved == null) return false
             entry = resolved
-            if (entry.createPhase == CheckRunCreatePhase.COMPLETED) return true
             if (entry.checkRunId == null) return false
-            if (rank(entry.confirmedStatus) >= rank(desired)) return true
+            val correctsResolvedFallback = entry.publicationIntent.cancellationCorrection() != null
+            if (correctsResolvedFallback && entry.publicationIntent?.generation != generation) return true
+            if (rank(entry.confirmedStatus) >= rank(desired) && !correctsResolvedFallback) return true
         }
 
         return updateAssigned(entry, identity, accessToken, repo, request.copy(status = desired), apiBase, label)
@@ -769,6 +795,8 @@ class CheckRunLifecycleCoordinator(
                 attempts = 0,
                 nextAttemptAtMillis = registry.nowMillis(),
                 lastError = null,
+                origin = CheckRunPublicationOrigin.LIFECYCLE,
+                inferredWrite = null,
             ),
         )
         return persist(next)
@@ -841,21 +869,23 @@ class CheckRunLifecycleCoordinator(
         }
 
         if (createRequest == null) return null
-        val latest = registry.entry(identity.promotionId) ?: return null
-        if (!identity.matches(latest) || latest.policyOutcome != original.policyOutcome) return null
-        val latestIntent = latest.publicationIntent
-        if (latestIntent?.action == CheckRunPublicationAction.LOOKUP_ONLY) return null
-        val requestToCreate = latestIntent?.request ?: createRequest
-        if (latest.createPhase != CheckRunCreatePhase.RESERVED && latest.createPhase != CheckRunCreatePhase.RETRYABLE) {
-            LOG.warn("GitHub Check Run create for promotion ${identity.promotionId} has an uncertain or rejected outcome; waiting for exact external_id recovery")
-            return null
-        }
-
-        val posting = latest.copy(
-            desiredStatus = maxStatus(latest.desiredStatus, requestToCreate.status),
-            createPhase = CheckRunCreatePhase.POSTING,
-        )
-        if (!persistWorker(posting, identity)) return null
+        val (posting, requestToCreate) = registry.withPromotionLock(identity.promotionId) {
+            val latest = registry.entry(identity.promotionId) ?: return@withPromotionLock null
+            if (!identity.matches(latest) || latest.policyOutcome != original.policyOutcome) return@withPromotionLock null
+            val latestIntent = latest.publicationIntent
+            if (latestIntent?.action == CheckRunPublicationAction.LOOKUP_ONLY) return@withPromotionLock null
+            if (latest.createPhase != CheckRunCreatePhase.RESERVED && latest.createPhase != CheckRunCreatePhase.RETRYABLE) {
+                LOG.warn("GitHub Check Run create for promotion ${identity.promotionId} has an uncertain or rejected outcome; waiting for exact external_id recovery")
+                return@withPromotionLock null
+            }
+            val request = latestIntent?.request ?: createRequest
+            val next = latest.copy(
+                desiredStatus = maxStatus(latest.desiredStatus, request.status),
+                createPhase = CheckRunCreatePhase.POSTING,
+                publicationIntent = latestIntent.armFallbackWrite(),
+            )
+            if (persistWorker(next, identity)) PreparedWrite(next, request) else null
+        } ?: return null
         return when (val result = gitHubClient.createCheckRun(
             accessToken,
             repo,
@@ -885,7 +915,7 @@ class CheckRunLifecycleCoordinator(
                 // later lifecycle/reconciliation event, but only after the exact
                 // external_id lookup above confirms that no run exists.
                 val phase = if (result.retryable) CheckRunCreatePhase.RETRYABLE else CheckRunCreatePhase.REJECTED
-                persistWorker(posting.copy(createPhase = phase), identity)
+                persistWorker(posting.copy(createPhase = phase), identity, posting.publicationIntent.fallbackWrite())
                 LOG.warn("GitHub rejected Check Run create for promotion ${identity.promotionId} with HTTP ${result.statusCode}")
                 null
             }
@@ -908,14 +938,16 @@ class CheckRunLifecycleCoordinator(
         val checkRunId = original.checkRunId ?: return false
         val externalId = original.externalId ?: return false
         val desired = maxStatus(original.desiredStatus, request.status)
+        val correction = original.publicationIntent.cancellationCorrection()
 
-        if (original.pendingUpdate) {
+        if (original.pendingUpdate || (correction != null && original.confirmedStatus == CheckRunStatus.COMPLETED)) {
             val remote = gitHubClient.getCheckRun(accessToken, repo, checkRunId, apiBase)
-            if (remote == null || !isExpectedRun(remote, identity, externalId)) {
+            if (remote == null || remote.id != checkRunId || !isExpectedRun(remote, identity, externalId)) {
                 LOG.warn("Could not verify the last Check Run update for promotion ${identity.promotionId}; no PATCH was retried")
                 return false
             }
-            if (rank(remote.status) >= rank(desired)) {
+            val reachedDesiredStatus = rank(remote.status) >= rank(desired)
+            if (reachedDesiredStatus && (correction == null || remote.conclusion == CheckRunConclusion.CANCELLED)) {
                 val verified = original.copy(
                     confirmedStatus = remote.status,
                     pendingUpdate = false,
@@ -923,36 +955,48 @@ class CheckRunLifecycleCoordinator(
                 )
                 return persistWorker(verified, identity)
             }
+            // An uncertain fallback may still reach GitHub. Do not send a
+            // contradictory result until we can see that specific conclusion.
+            if (correction != null && (!reachedDesiredStatus || remote.conclusion != correction.conclusion)) {
+                LOG.warn("Could not verify the inferred Check Run conclusion for promotion ${identity.promotionId}; leaving the cancellation pending")
+                return false
+            }
         }
 
-        if (desired == CheckRunStatus.COMPLETED && original.confirmedStatus == CheckRunStatus.COMPLETED) {
+        if (correction == null && desired == CheckRunStatus.COMPLETED && original.confirmedStatus == CheckRunStatus.COMPLETED) {
             return persistWorker(original.copy(createPhase = CheckRunCreatePhase.COMPLETED, pendingUpdate = false), identity)
         }
         if (rank(request.status) < rank(desired)) return true
 
-        val current = registry.entry(identity.promotionId) ?: return false
-        if (!identity.matches(current) || current.policyOutcome != original.policyOutcome) return false
-        val currentRequest = current.publicationIntent?.takeIf {
-            it.action == CheckRunPublicationAction.PUBLISH
-        }?.request ?: request
-        val currentDesired = maxStatus(current.desiredStatus, currentRequest.status)
-        val patching = current.copy(desiredStatus = currentDesired, pendingUpdate = true)
-        if (!persistWorker(patching, identity)) return false
-        return when (val result = gitHubClient.updateCheckRun(
-            accessToken, repo, checkRunId, currentRequest.copy(status = currentDesired, externalId = null), apiBase,
-        )) {
+        val (patching, currentRequest) = registry.withPromotionLock(identity.promotionId) {
+            val current = registry.entry(identity.promotionId) ?: return@withPromotionLock null
+            if (!identity.matches(current) || current.policyOutcome != original.policyOutcome) return@withPromotionLock null
+            val currentIntent = current.publicationIntent
+            if (currentIntent.cancellationCorrection() != correction ||
+                (correction != null && currentIntent?.generation != original.publicationIntent?.generation)
+            ) return@withPromotionLock null
+            val latestRequest = currentIntent?.takeIf { it.action == CheckRunPublicationAction.PUBLISH }?.request ?: request
+            val currentDesired = maxStatus(current.desiredStatus, latestRequest.status)
+            val next = current.copy(
+                desiredStatus = currentDesired,
+                pendingUpdate = true,
+                publicationIntent = currentIntent.armFallbackWrite(),
+            )
+            if (persistWorker(next, identity)) PreparedWrite(next, latestRequest.copy(status = currentDesired, externalId = null)) else null
+        } ?: return false
+        return when (val result = gitHubClient.updateCheckRun(accessToken, repo, checkRunId, currentRequest, apiBase)) {
             CheckRunUpdateResult.Accepted -> {
                 val confirmed = patching.copy(
-                    confirmedStatus = currentDesired,
+                    confirmedStatus = currentRequest.status,
                     pendingUpdate = false,
-                    createPhase = if (currentDesired == CheckRunStatus.COMPLETED) CheckRunCreatePhase.COMPLETED else CheckRunCreatePhase.ACTIVE,
+                    createPhase = if (currentRequest.status == CheckRunStatus.COMPLETED) CheckRunCreatePhase.COMPLETED else CheckRunCreatePhase.ACTIVE,
                 )
                 val saved = persistWorker(confirmed, identity)
                 if (!saved) LOG.warn("GitHub accepted the $label Check Run update for promotion ${identity.promotionId}, but its id could not be saved; the registry will retry persistence")
                 saved
             }
             is CheckRunUpdateResult.Rejected -> {
-                persistWorker(patching.copy(pendingUpdate = false), identity)
+                persistWorker(patching.copy(pendingUpdate = false), identity, patching.publicationIntent.fallbackWrite())
                 LOG.warn("GitHub rejected the $label Check Run update for promotion ${identity.promotionId} with HTTP ${result.statusCode}")
                 false
             }
@@ -963,6 +1007,18 @@ class CheckRunLifecycleCoordinator(
             }
         }
     }
+
+    private fun DurableCheckRunPublicationIntent?.armFallbackWrite(): DurableCheckRunPublicationIntent? {
+        if (this?.origin != CheckRunPublicationOrigin.FALLBACK) return this
+        val conclusion = request?.conclusion ?: return this
+        return copy(inferredWrite = InferredCheckRunWrite(generation, conclusion))
+    }
+
+    private fun DurableCheckRunPublicationIntent?.fallbackWrite(): InferredCheckRunWrite? =
+        this?.takeIf { it.origin == CheckRunPublicationOrigin.FALLBACK }?.inferredWrite
+
+    private fun DurableCheckRunPublicationIntent?.cancellationCorrection(): InferredCheckRunWrite? =
+        this?.takeIf { it.origin == CheckRunPublicationOrigin.QUEUE_CANCELLATION }?.inferredWrite
 
     private fun processRecovery(
         identity: CheckRunIdentity,
@@ -1037,8 +1093,11 @@ class CheckRunLifecycleCoordinator(
         }
 
     /** Merge a worker's remote result with callback state written while HTTP was in flight. */
-    private fun persistWorker(candidate: OpenCheckRunRegistry.Entry, identity: CheckRunIdentity): Boolean =
-        registry.withPromotionLock(identity.promotionId) {
+    private fun persistWorker(
+        candidate: OpenCheckRunRegistry.Entry,
+        identity: CheckRunIdentity,
+        rejectedWrite: InferredCheckRunWrite? = null,
+    ): Boolean = registry.withPromotionLock(identity.promotionId) {
             val current = registry.entry(identity.promotionId) ?: return@withPromotionLock false
             if (!identity.matches(current) || !identity.matches(candidate)) {
                 warnMismatch(identity)
@@ -1055,6 +1114,8 @@ class CheckRunLifecycleCoordinator(
                 candidateIntent == null -> currentIntent
                 currentIntent.generation > candidateIntent.generation -> currentIntent
                 else -> candidateIntent
+            }?.let {
+                if (rejectedWrite != null && it.inferredWrite == rejectedWrite) it.copy(inferredWrite = null) else it
             }
             val phase = when (current.createPhase) {
                 CheckRunCreatePhase.COMPLETED, CheckRunCreatePhase.ABANDONED -> current.createPhase

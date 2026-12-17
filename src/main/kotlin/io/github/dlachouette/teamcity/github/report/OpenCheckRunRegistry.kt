@@ -519,20 +519,25 @@ class OpenCheckRunRegistry(
         )
     }
 
-    private fun encodePublicationIntent(intent: DurableCheckRunPublicationIntent): String = listOf(
-        intent.action.name,
-        encodeField(intent.label),
-        intent.generation.toString(),
-        intent.queuedAtMillis.toString(),
-        intent.attempts.toString(),
-        intent.nextAttemptAtMillis.toString(),
-        intent.lastError?.let(::encodeField) ?: NULL_FIELD,
-        intent.request?.let(::encodeCheckRunRequest)?.let(::encodeField) ?: NULL_FIELD,
-    ).joinToString(":")
+    private fun encodePublicationIntent(intent: DurableCheckRunPublicationIntent): String = buildList {
+        add(intent.action.name)
+        add(encodeField(intent.label))
+        add(intent.generation.toString())
+        add(intent.queuedAtMillis.toString())
+        add(intent.attempts.toString())
+        add(intent.nextAttemptAtMillis.toString())
+        add(intent.lastError?.let(::encodeField) ?: NULL_FIELD)
+        add(intent.request?.let(::encodeCheckRunRequest)?.let(::encodeField) ?: NULL_FIELD)
+        if (intent.origin != CheckRunPublicationOrigin.LIFECYCLE) {
+            add(intent.origin.name)
+            add(intent.inferredWrite?.generation?.toString() ?: NULL_FIELD)
+            add(intent.inferredWrite?.conclusion?.name ?: NULL_FIELD)
+        }
+    }.joinToString(":")
 
     private fun decodePublicationIntent(value: String): DurableCheckRunPublicationIntent? {
         val fields = value.split(':')
-        if (fields.size != 8) return null
+        if (fields.size != 8 && fields.size != 11) return null
         val action = runCatching { CheckRunPublicationAction.valueOf(fields[0]) }.getOrNull() ?: return null
         val label = decodeField(fields[1]) ?: return null
         val generation = fields[2].toLongOrNull()?.takeIf { it > 0 } ?: return null
@@ -543,6 +548,25 @@ class OpenCheckRunRegistry(
         val request = if (fields[7] == NULL_FIELD) null else decodeField(fields[7])?.let(::decodeCheckRunRequest) ?: return null
         if ((action == CheckRunPublicationAction.PUBLISH) != (request != null)) return null
         if (action == CheckRunPublicationAction.LOOKUP_ONLY && label.isBlank()) return null
+        val origin = if (fields.size == 11) {
+            runCatching { CheckRunPublicationOrigin.valueOf(fields[8]) }.getOrNull() ?: return null
+        } else CheckRunPublicationOrigin.LIFECYCLE
+        val inferredWrite = if (fields.size == 11 && (fields[9] != NULL_FIELD || fields[10] != NULL_FIELD)) {
+            val writtenGeneration = fields[9].toLongOrNull()?.takeIf { it > 0 } ?: return null
+            val writtenConclusion = runCatching { CheckRunConclusion.valueOf(fields[10]) }.getOrNull() ?: return null
+            InferredCheckRunWrite(writtenGeneration, writtenConclusion)
+        } else null
+        when (origin) {
+            CheckRunPublicationOrigin.LIFECYCLE -> if (fields.size != 8) return null
+            CheckRunPublicationOrigin.FALLBACK -> {
+                if (request?.status != CheckRunStatus.COMPLETED || request.conclusion == null) return null
+                if (inferredWrite != null && inferredWrite != InferredCheckRunWrite(generation, request.conclusion)) return null
+            }
+            CheckRunPublicationOrigin.QUEUE_CANCELLATION -> {
+                if (request?.status != CheckRunStatus.COMPLETED || request.conclusion != CheckRunConclusion.CANCELLED) return null
+                if (inferredWrite != null && inferredWrite.generation >= generation) return null
+            }
+        }
         return DurableCheckRunPublicationIntent(
             action = action,
             request = request,
@@ -552,6 +576,8 @@ class OpenCheckRunRegistry(
             attempts = attempts,
             nextAttemptAtMillis = nextAttempt,
             lastError = lastError,
+            origin = origin,
+            inferredWrite = inferredWrite,
         )
     }
 
@@ -681,6 +707,15 @@ enum class CheckRunPublicationAction {
     LOOKUP_ONLY,
 }
 
+enum class CheckRunPublicationOrigin {
+    LIFECYCLE,
+    FALLBACK,
+    QUEUE_CANCELLATION,
+}
+
+/** A terminal fallback was durably recorded immediately before its HTTP write. */
+data class InferredCheckRunWrite(val generation: Long, val conclusion: CheckRunConclusion)
+
 data class DurableCheckRunPublicationIntent(
     val action: CheckRunPublicationAction,
     val request: CheckRunRequest?,
@@ -690,4 +725,6 @@ data class DurableCheckRunPublicationIntent(
     val attempts: Int = 0,
     val nextAttemptAtMillis: Long = queuedAtMillis,
     val lastError: String? = null,
+    val origin: CheckRunPublicationOrigin = CheckRunPublicationOrigin.LIFECYCLE,
+    val inferredWrite: InferredCheckRunWrite? = null,
 )

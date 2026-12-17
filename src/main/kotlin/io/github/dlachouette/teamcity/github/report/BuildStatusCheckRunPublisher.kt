@@ -560,6 +560,7 @@ class BuildStatusCheckRunPublisher(
         build: SBuild,
         interrupted: Boolean,
         target: OpenCheckRunRegistry.Entry? = null,
+        fromHistory: Boolean = false,
     ): Boolean {
         // A build that "failed to start" (e.g. a failed snapshot
         // dependency) may carry no revisions of its own; fall back to the
@@ -621,6 +622,7 @@ class BuildStatusCheckRunPublisher(
             request,
             "completed (${mapping.conclusion.apiValue})",
             backfillOnly = target != null,
+            origin = if (fromHistory) CheckRunPublicationOrigin.FALLBACK else CheckRunPublicationOrigin.LIFECYCLE,
         )
     }
 
@@ -713,8 +715,12 @@ class BuildStatusCheckRunPublisher(
                     outputTitle = "Cancelled before start",
                     outputSummary = truncateSummary(summary),
                     detailsUrl = safeUrl { webLinks.getConfigurationHomePageUrl(ctx.buildType) },
+                    completedAt = BuildTimeline.iso(System.currentTimeMillis()),
                 )
-                post(ctx, promotion.id, request, "queue-removed/cancelled")
+                post(
+                    ctx, promotion.id, request, "queue-removed/cancelled",
+                    origin = CheckRunPublicationOrigin.QUEUE_CANCELLATION,
+                )
             }
             QueueRemovalAction.KEEP_FINISHED_ROW ->
                 // No "Queued" was posted for this duplicate, so the row still shows
@@ -869,7 +875,12 @@ class BuildStatusCheckRunPublisher(
         } catch (e: Exception) {
             null
         }
-        if (latest != null) return publishCompleted(latest, latest.canceledInfo != null, entry)
+        if (latest != null) {
+            return publishCompleted(
+                latest, latest.canceledInfo != null, entry,
+                fromHistory = latest.buildPromotion.id != entry.promotionId,
+            )
+        }
         val config = BridgeFeatureReader.read(buildType)?.takeIf { it.publishChecks }
             ?: return lifecycle.abandon(entry.promotionId)
         if (!serverSettings.isRepoAllowed(config.repo.slug)) return lifecycle.abandon(entry.promotionId)
@@ -888,7 +899,7 @@ class BuildStatusCheckRunPublisher(
                 "listening). Re-run the check to build it again.",
             detailsUrl = safeUrl { webLinks.getConfigurationHomePageUrl(buildType) },
         )
-        return post(ctx, entry.promotionId, request, "reconciled/vanished", backfillOnly = true)
+        return post(ctx, entry.promotionId, request, "reconciled/vanished", origin = CheckRunPublicationOrigin.FALLBACK)
     }
 
     private fun post(
@@ -897,12 +908,13 @@ class BuildStatusCheckRunPublisher(
         request: CheckRunRequest,
         label: String,
         backfillOnly: Boolean = false,
+        origin: CheckRunPublicationOrigin = CheckRunPublicationOrigin.LIFECYCLE,
     ): Boolean {
         if (serverSettings.dryRun()) {
             LOG.info("[dry-run] would publish $label Check Run for ${ctx.repo.slug}@${ctx.headSha}")
             return false
         }
-        val ok = lifecycle.enqueuePublication(identityFor(promotionId, ctx), ctx.repo, request, label, backfillOnly)
+        val ok = lifecycle.enqueuePublication(identityFor(promotionId, ctx), ctx.repo, request, label, backfillOnly, origin)
         if (!ok) {
             metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
             LOG.warn("Could not durably queue Check Run publication ($label) for ${ctx.repo.slug}@${ctx.headSha}")
