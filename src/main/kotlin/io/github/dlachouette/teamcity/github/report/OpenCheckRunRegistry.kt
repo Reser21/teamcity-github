@@ -184,7 +184,11 @@ class OpenCheckRunRegistry(
         try {
             file.readLines(StandardCharsets.UTF_8).forEach { line ->
                 if (line.isBlank()) return@forEach
-                if (line.startsWith("v3\t") || line.startsWith("v4\t")) {
+                // v4 is shared: compacted policy snapshots have a promotion id
+                // in column two, while journal records have an operation tag.
+                if (line.startsWith("v3\t") || line.startsWith("v4\tU\t") ||
+                    line.startsWith("v4\tN\t") || line.startsWith("v4\tD\t")
+                ) {
                     journalStarted = true
                     loadedJournalEvents++
                     when (val event = parseEvent(line)) {
@@ -424,7 +428,9 @@ class OpenCheckRunRegistry(
         val phase = runCatching { CheckRunCreatePhase.valueOf(fields[10]) }.getOrNull() ?: return null
         val pendingUpdate = fields[11].toBooleanStrictOrNull() ?: return null
         val openedAt = fields[12].toLongOrNull() ?: return null
-        val policyOutcome = if ((isV4 || isV5) && fields[13].isNotEmpty()) decodePolicyOutcome(fields[13]) ?: return null else null
+        val policyOutcome = if (isV4 || (isV5 && fields[13].isNotEmpty())) {
+            decodePolicyOutcome(fields[13]) ?: return null
+        } else null
         val publicationKind = if (isV5) {
             runCatching { CheckRunPublicationKind.valueOf(fields[14]) }.getOrNull() ?: return null
         } else {
