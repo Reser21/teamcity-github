@@ -91,7 +91,7 @@ class OpenCheckRunRegistry(
     fun openEntries(): List<Entry> = snapshot().filterNot(::isTerminal)
 
     fun promotionOpenEntries(): List<Entry> = openEntries().filter {
-        it.publicationKind == CheckRunPublicationKind.PROMOTION
+        it.publicationKind == CheckRunPublicationKind.PROMOTION && it.createPhase != CheckRunCreatePhase.REJECTED
     }
 
     @Synchronized

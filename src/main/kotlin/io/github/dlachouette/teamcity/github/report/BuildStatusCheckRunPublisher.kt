@@ -984,6 +984,7 @@ class BuildStatusCheckRunPublisher(
                     LOG.info("Published ${initialIntent.label} Check Run for ${identity.repoSlug}@${identity.headSha}")
                 }
             }
+            CheckRunPublicationAttempt.PERMANENT_REJECTION,
             CheckRunPublicationAttempt.RETRYABLE_FAILURE -> {
                 metrics.inc(io.github.dlachouette.teamcity.github.web.BridgeMetrics.CHECK_RUNS_FAILED)
             }

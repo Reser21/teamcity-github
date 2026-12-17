@@ -119,6 +119,9 @@ internal class CheckRunPublicationDispatcher(
                 metrics.inc(BridgeMetrics.CHECK_RUN_PUBLICATION_ATTEMPT_MS_COUNT)
             }
 
+            if (outcome == CheckRunPublicationAttempt.PERMANENT_REJECTION) {
+                metrics.inc(BridgeMetrics.CHECK_RUN_PUBLICATION_FAILURES)
+            }
             val after = registry.entry(promotionId) ?: return
             val pending = after.publicationIntent ?: return
             if (pending.generation != intent.generation) return // a newer lifecycle event superseded this attempt
@@ -132,6 +135,7 @@ internal class CheckRunPublicationDispatcher(
                     defer(promotionId, pending, "publication attempt failed", blocked = false)
                     metrics.inc(BridgeMetrics.CHECK_RUN_PUBLICATION_FAILURES)
                 }
+                CheckRunPublicationAttempt.PERMANENT_REJECTION -> Unit // its generation was already retired
                 CheckRunPublicationAttempt.BLOCKED -> {
                     defer(promotionId, pending, "publication is blocked by current configuration or identity", blocked = true)
                 }

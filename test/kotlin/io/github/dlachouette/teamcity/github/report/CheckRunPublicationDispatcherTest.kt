@@ -379,6 +379,71 @@ class CheckRunPublicationDispatcherTest {
     }
 
     @Test
+    fun `a permanently rejected promotion stops dispatch and stays closed across restart`(@TempDir tmp: Path) {
+        LocalCheckRunHttpServer(firstPostRejectionStatus = 422).use { server ->
+            val file = tmp.resolve("runs.tsv").toFile()
+            val clock = AtomicLong(1000L)
+            val registry = OpenCheckRunRegistry(file, now = clock::get).also { assertTrue(it.load()) }
+            val coordinator = CheckRunLifecycleCoordinator(registry, configuredClient())
+            val identity = identity(651)
+            assertTrue(coordinator.enqueuePublication(identity, repo, request(identity, CheckRunStatus.QUEUED), "queued"))
+            dispatcher(registry, coordinator, server, workerCount = 1, queueCapacity = 1, nowMillis = clock::get).use {
+                await(WAIT_SECONDS) {
+                    val current = registry.entry(identity.promotionId)
+                    current?.createPhase == CheckRunCreatePhase.REJECTED && current.publicationIntent == null
+                }
+            }
+
+            assertEquals(1, server.listCount.get())
+            assertEquals(1, server.postCount.get())
+            assertEquals(1L, server.metrics.snapshot()[BridgeMetrics.CHECK_RUN_PUBLICATION_FAILURES])
+            assertEquals(0L, server.metrics.snapshot()[BridgeMetrics.CHECK_RUN_PUBLICATION_RETRIES] ?: 0L)
+            clock.addAndGet(120_000L)
+            val restarted = OpenCheckRunRegistry(file, now = clock::get).also { assertTrue(it.load()) }
+            assertEquals(CheckRunCreatePhase.REJECTED, restarted.entry(identity.promotionId)?.createPhase)
+            assertEquals(0, restarted.publicationIntentCount())
+            assertTrue(restarted.pendingPublicationEntries(clock.get(), emptySet(), 1).isEmpty())
+            assertTrue(restarted.promotionOpenEntries().isEmpty())
+
+            // A later lifecycle event still gets an exact lookup, not a second create.
+            val next = CheckRunLifecycleCoordinator(restarted, configuredClient())
+            assertTrue(next.enqueuePublication(identity, repo, request(identity, CheckRunStatus.COMPLETED), "finished"))
+            assertEquals(
+                CheckRunPublicationAttempt.PERMANENT_REJECTION,
+                next.processPublication(identity, "test-token", repo, server.apiBase),
+            )
+            assertEquals(2, server.listCount.get())
+            assertEquals(1, server.postCount.get())
+            assertEquals(0, restarted.publicationIntentCount())
+        }
+    }
+
+    @Test
+    fun `a permanent rejection cannot acknowledge a newer lifecycle generation`(@TempDir tmp: Path) {
+        LocalCheckRunHttpServer(holdPosts = true, firstPostRejectionStatus = 422).use { server ->
+            val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile()).also { assertTrue(it.load()) }
+            val coordinator = CheckRunLifecycleCoordinator(registry, configuredClient())
+            val identity = identity(652)
+            assertTrue(coordinator.enqueuePublication(identity, repo, request(identity, CheckRunStatus.QUEUED), "queued"))
+            dispatcher(registry, coordinator, server, workerCount = 1, queueCapacity = 1).use {
+                try {
+                    assertTrue(server.postsEntered.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    assertTrue(coordinator.enqueuePublication(identity, repo, request(identity, CheckRunStatus.COMPLETED), "finished"))
+                    assertEquals(2L, registry.entry(identity.promotionId)?.publicationIntent?.generation)
+                } finally {
+                    server.releasePosts()
+                }
+                await(WAIT_SECONDS) { registry.publicationIntentCount() == 0 }
+            }
+            assertEquals(2, server.listCount.get(), "the newer intent must still get its own exact lookup")
+            assertEquals(1, server.postCount.get())
+            assertEquals(CheckRunCreatePhase.REJECTED, registry.entry(identity.promotionId)?.createPhase)
+            assertEquals(CheckRunStatus.COMPLETED, registry.entry(identity.promotionId)?.desiredStatus)
+            assertEquals(1L, server.metrics.snapshot()[BridgeMetrics.CHECK_RUN_PUBLICATION_FAILURES])
+        }
+    }
+
+    @Test
     fun `retryable worker failures increment failure and retry metrics while retaining intent`(@TempDir tmp: Path) {
         val registry = OpenCheckRunRegistry(tmp.resolve("runs.tsv").toFile()).also { assertTrue(it.load()) }
         val coordinator = CheckRunLifecycleCoordinator(registry, configuredClient())
@@ -708,6 +773,7 @@ class CheckRunPublicationDispatcherTest {
         private val closed = java.util.concurrent.atomic.AtomicBoolean()
         val postsEntered = CountDownLatch(expectedPosts)
         private val allowPostResponses = CountDownLatch(if (holdPosts) 1 else 0)
+        val listCount = AtomicInteger()
         val postCount = AtomicInteger()
         val patchCount = AtomicInteger()
         val maxConcurrentPosts = AtomicInteger()
@@ -776,6 +842,7 @@ class CheckRunPublicationDispatcherTest {
         }
 
         private fun listRuns(exchange: HttpExchange) {
+            listCount.incrementAndGet()
             val headSha = exchange.requestURI.path.substringAfter("/commits/").substringBefore("/check-runs")
             val runs = remoteRuns.values.filter { it.headSha == headSha }
             val payload = mapper.createObjectNode().put("total_count", runs.size)

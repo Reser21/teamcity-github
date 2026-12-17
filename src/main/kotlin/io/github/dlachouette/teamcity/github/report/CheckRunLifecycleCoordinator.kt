@@ -184,8 +184,8 @@ class CheckRunLifecycleCoordinator(
         } else {
             entry = registry.entry(identity.promotionId) ?: return@synchronized CheckRunPublicationAttempt.BLOCKED
             when (entry.createPhase) {
+                CheckRunCreatePhase.REJECTED -> finishRejectedPublication(identity, intent)
                 CheckRunCreatePhase.LEGACY,
-                CheckRunCreatePhase.REJECTED,
                 CheckRunCreatePhase.ABANDONED,
                 CheckRunCreatePhase.POLICY_PENDING -> CheckRunPublicationAttempt.BLOCKED
                 else -> CheckRunPublicationAttempt.RETRYABLE_FAILURE
@@ -1006,7 +1006,9 @@ class CheckRunLifecycleCoordinator(
                 acknowledgePublication(identity, intent.generation)
                 CheckRunPublicationAttempt.ACKNOWLEDGED
             }
-            CheckRunLookup.NotFound -> CheckRunPublicationAttempt.RETRYABLE_FAILURE
+            CheckRunLookup.NotFound -> if (entry.createPhase == CheckRunCreatePhase.REJECTED) {
+                finishRejectedPublication(identity, intent)
+            } else CheckRunPublicationAttempt.RETRYABLE_FAILURE
             CheckRunLookup.Ambiguous -> {
                 LOG.warn("Multiple GitHub Check Runs match promotion ${identity.promotionId}; refusing to guess an id")
                 CheckRunPublicationAttempt.BLOCKED
@@ -1014,6 +1016,16 @@ class CheckRunLifecycleCoordinator(
             CheckRunLookup.Unavailable -> CheckRunPublicationAttempt.RETRYABLE_FAILURE
         }
     }
+
+    // A definitive create rejection is not a temporary gate. Retain the
+    // phase (no further POST), retiring only this generation. A later
+    // callback may still recover a run by exact external id.
+    private fun finishRejectedPublication(
+        identity: CheckRunIdentity,
+        intent: DurableCheckRunPublicationIntent,
+    ): CheckRunPublicationAttempt =
+        if (acknowledgePublication(identity, intent.generation)) CheckRunPublicationAttempt.PERMANENT_REJECTION
+        else CheckRunPublicationAttempt.BLOCKED
 
     private fun acknowledgePublication(identity: CheckRunIdentity, generation: Long): Boolean =
         registry.withPromotionLock(identity.promotionId) {
@@ -1154,5 +1166,6 @@ class CheckRunLifecycleCoordinator(
 enum class CheckRunPublicationAttempt {
     ACKNOWLEDGED,
     RETRYABLE_FAILURE,
+    PERMANENT_REJECTION,
     BLOCKED,
 }

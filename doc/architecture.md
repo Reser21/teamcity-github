@@ -410,9 +410,12 @@ sequenceDiagram
   allowlist and dry-run switch, then resolve credentials and call GitHub. No
   credential is written to the registry. Retries use bounded backoff; an
   uncertain promotion POST only performs exact `external_id` lookup and never
-  authorizes another POST. The dispatcher reports backlog, enqueue latency,
-  attempt time, failures, and retry counts through the Prometheus metrics
-  endpoint.
+  authorizes another POST. A permanent promotion create rejection retires
+  that intent and records a failure instead of retrying on each poll or
+  reconciliation sweep. Later lifecycle events may look up that exact run
+  but cannot repeat the rejected POST. The dispatcher reports backlog,
+  enqueue latency, attempt time, failures, and retry counts through the
+  Prometheus metrics endpoint.
 - Queue removal keeps its prepare / remove / verify / commit transaction local
   and synchronous under the promotion lock. The committed policy result becomes
   a durable publication intent before the lock is released; the worker does
